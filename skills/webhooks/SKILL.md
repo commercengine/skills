@@ -23,7 +23,7 @@ Commerce Engine sends every event a webhook subscribes to as a signed `POST` wit
 | 1. Register | Register the endpoint URL and the events it subscribes to through the admin Webhooks API. Keep the webhook's secret in `CE_WEBHOOK_SECRET` |
 | 2. Read the raw body | Verify the exact bytes received, before any JSON parsing |
 | 3. Verify | `X-CE-Signature` is `sha256=` + hex HMAC-SHA256 of the raw body, keyed with the secret. Compare in constant time; reject with `401` |
-| 4. Deduplicate | Key on `event_id` (`X-CE-Event-ID`): it's the same on every retry. `delivery_id` changes per attempt |
+| 4. Deduplicate | Key on the verified body's `event_id` (also sent, unsigned, as `X-CE-Event-ID`): it's the same on every retry. `delivery_id` changes per attempt |
 | 5. Route | `switch (envelope.event)`. The record is in `payload.properties`; entity ids sit on `payload` (`payload.order_number`) |
 | 6. Acknowledge | Return `2XX` promptly and queue heavy work. Failed deliveries are retried 3 times (5s, 30s, 5m); a `410` disables the webhook |
 
@@ -31,13 +31,13 @@ Commerce Engine sends every event a webhook subscribes to as a signed `POST` wit
 
 ### Headers
 
-Every request carries four headers. The last three repeat body fields, so you can log or route before parsing, but trust them only after the signature checks out.
+Every request carries four `X-CE-*` headers. The last three repeat body fields, so you can log them before parsing. The signature covers the body only, not the headers: a verified signature doesn't vouch for them. Route and deduplicate on the verified body's fields, and treat the headers as hints.
 
 | Header | Equals | Use it for |
 |--------|--------|------------|
 | `X-CE-Signature` | - | `sha256=` followed by 64 lowercase hex characters (`^sha256=[0-9a-f]{64}$`): the HMAC-SHA256 of the raw request body, keyed with the webhook secret |
 | `X-CE-Event` | body `event` | Event name, e.g. `order.created` |
-| `X-CE-Event-ID` | body `event_id` | Idempotency key. Stable across retries of the same event |
+| `X-CE-Event-ID` | body `event_id` | Stable across retries of the same event. Deduplicate on the body `event_id` |
 | `X-CE-Delivery-ID` | body `delivery_id` | Unique per delivery attempt. Use it to trace attempts, not to deduplicate |
 
 Header names are case-insensitive. Node.js lowercases them (`req.headers["x-ce-signature"]`), and `Headers.get()` and Express `req.get()` match any case.
@@ -99,7 +99,7 @@ Header names are case-insensitive. Node.js lowercases them (`req.headers["x-ce-s
 | `410 Gone` | Read as "endpoint permanently removed": the webhook is **disabled** and gets no more deliveries |
 | `5XX`, or any other failure | A failed delivery, retried three times, after 5s, 30s and 5m. Each retry has the same `event_id`, with a new `delivery_id` and envelope `timestamp` |
 
-- Respond promptly. The spec doesn't publish a timeout, so acknowledge first and do the work in the background.
+- Respond promptly. The [webhooks guide](https://www.commercengine.io/docs/api-reference/webhooks/overview) gives a 30-second timeout (the spec itself states none), and a delivery that times out is retried like any other failure. Acknowledge first and do the work in the background.
 - The spec lists no attempts after the third retry. After an outage longer than that window, re-read anything critical from the Commerce Engine API.
 - Return `2XX` for events you don't handle. A `4XX` is a failed delivery and gets retried; a `410` turns the webhook off.
 
@@ -116,7 +116,7 @@ Grouped as the spec tags them. The [webhook index](https://llm-docs.commercengin
 | Section | Tag | Events | Representative events | Ids on `payload` |
 |---------|-----|-------:|-----------------------|------------------|
 | Orders | Orders (order lifecycle) | 13 | `order.created`, `checkout.completed`, `order.confirmed`, `order.awaiting_approval`, `order.payment_failed`, `order.cancelled`, `order.completed`, `order.updated`, `order.return.requested` | `order_number` (returns: `return_request_number`) |
-| | Payments (payments and refunds) | 28 | `payment.created`, `payment.success`, `payment.failed`, `payment.retried`, `payment.refund.initiated` / `.success` / `.failed`, `payment.settled`, `payment.exception.recorded`, `credit_balance.updated` | `payment_request_number`, `refund_request_number` or `payment_id`, plus `order_number` when there is one |
+| | Payments (payments and refunds) | 28 | `payment.created`, `payment.success`, `payment.failed`, `payment.retried`, `payment.refund.initiated` / `.success` / `.failed`, `payment.settled`, `payment.exception.recorded`, `credit_balance.updated` | `payment_request_number`, `refund_request_number`, `payment_id` or `exception_id`, plus `order_number` when there is one (credit balance: `customer_id`, `balance_refund_id`) |
 | | Shipping | 10 | `shipment.created`, `shipment.scheduled`, `shipment.shipped`, `shipment.delivered`, `shipment.returned`, `shipment.cancelled`, `shipment.updated` | `order_number`, `shipment_id` |
 | | Invoices | 6 | `invoice.created`, `invoice.updated`, `external_invoice.created`, `external_invoice.cancelled` | `invoice_id` |
 | Shopping | Carts (carts and wishlists) | 15 | `cart.created`, `cart.item.created` / `.updated` / `.deleted`, `cart.coupon.applied`, `cart.address.updated`, `wishlist.item.created` | `cart_id` (wishlists: `user_id`) |
@@ -345,7 +345,7 @@ Use `--data-binary` and `printf '%s'`: a trailing newline or a re-encoded body c
 - You need the result right away: use the SDK response (or poll the API)
 - You're building real-time UI updates: use the SDK response or polling
 - You need guaranteed ordering: deliveries can arrive out of order
-- You're tracking shopper behaviour for analytics or ads: see `analytics/`
+- You're tracking shopper behaviour for analytics or ads: see the `ce-analytics` skill (`analytics/`). Webhooks are a separate, server-to-server channel for your backend; don't replay them into a CDP as analytics events
 
 ## Common Pitfalls
 
@@ -357,7 +357,7 @@ Use `--data-binary` and `printf '%s'`: a trailing newline or a re-encoded body c
 | CRITICAL | Webhook route requires auth | Make the route public and exclude it from auth middleware. The signature is the authentication |
 | HIGH | Old signature format | The header is `X-CE-Signature: sha256=<hex>`, not bare hex in `x-webhook-signature`. Strip the `sha256=` prefix before comparing |
 | HIGH | Returning `410` for unknown events or missing records | `410` disables the whole webhook. Return `2XX` for events you ignore |
-| HIGH | Deduplicating on `delivery_id` | It changes on every attempt. Use `event_id` (`X-CE-Event-ID`) |
+| HIGH | Deduplicating on `delivery_id` | It changes on every attempt. Use the verified body's `event_id` |
 | HIGH | Slow handler | Acknowledge with `2XX` first and queue the work. A failed delivery gets only three retries (5s, 30s, 5m) |
 | HIGH | Routing on `event_type` or reading data at the top level | Route on `event`. The record is in `payload.properties`, and ids are on `payload` (`payload.order_number`) |
 | HIGH | Waiting only for `shipment.shipped` / `shipment.delivered` | Manual status changes arrive as `shipment.updated`. Check `properties.status` |
@@ -372,7 +372,7 @@ Use `--data-binary` and `printf '%s'`: a trailing newline or a re-encoded body c
 
 - `orders/` - Order, payment, refund and shipment data from the storefront SDK
 - `cart-checkout/` - The checkout flow behind `checkout.completed` and `payment.*` events
-- `analytics/` - Browser and server analytics events (`@commercengine/analytics`), separate from webhooks
+- `analytics/` (`ce-analytics`) - Browser and server analytics events (`@commercengine/analytics`), separate from webhooks
 - `setup/` - Environment variable configuration
 
 ## Documentation

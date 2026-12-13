@@ -52,7 +52,12 @@ import { storefront } from "@/lib/storefront";
 
 export function StorefrontBootstrap() {
   useEffect(() => {
-    storefront.bootstrap().catch(console.error);
+    // Rejects once if the API refuses to refresh a stored session (the SDK clears it);
+    // the retry starts a new anonymous session.
+    storefront
+      .bootstrap()
+      .catch(() => storefront.bootstrap())
+      .catch(console.error);
   }, []);
   return null;
 }
@@ -62,7 +67,7 @@ export function StorefrontBootstrap() {
 
 ```tsx
 // routes/__root.tsx
-import { createRootRoute, Outlet } from "@tanstack/react-router";
+import { createRootRoute, HeadContent, Outlet, Scripts } from "@tanstack/react-router";
 import { StorefrontBootstrap } from "@/components/storefront-bootstrap";
 
 export const Route = createRootRoute({
@@ -72,14 +77,20 @@ export const Route = createRootRoute({
 function RootComponent() {
   return (
     <html lang="en">
+      <head>
+        <HeadContent />
+      </head>
       <body>
         <StorefrontBootstrap />
         <Outlet />
+        <Scripts />
       </body>
     </html>
   );
 }
 ```
+
+`<HeadContent />` renders the routes' `head` metadata, and `<Scripts />` loads the client bundle. Without `<Scripts />` the page never hydrates, so the bootstrap `useEffect` never runs.
 
 ### 5. Environment Variables
 
@@ -305,41 +316,66 @@ Pre-rendered routes automatically use `publicStorefront()` from route loaders. D
 ## Hosted Checkout + TanStack Start
 
 ```typescript
-// lib/storefront.ts — add onTokensUpdated
+// lib/storefront.ts — add onTokensUpdated, onTokensCleared and checkoutEnvironment
 export const storefrontConfig = {
   storeId: import.meta.env.VITE_STORE_ID,
   apiKey: import.meta.env.VITE_API_KEY,
   environment: Environment.Staging,
   tokenStorageOptions: { prefix: "myapp_" },
-  onTokensUpdated: (accessToken, refreshToken) => {
+  // lib/storefront.server.ts builds from this config too, so both callbacks return early on the server.
+  onTokensUpdated: (accessToken: string, refreshToken: string) => {
     if (typeof window !== "undefined") {
       void import("@commercengine/checkout").then(({ getCheckout }) => {
         getCheckout().updateTokens(accessToken, refreshToken);
       });
     }
   },
+  // The API refused a refresh and the SDK cleared the session. Checkout still holds the
+  // refused pair: start a new anonymous session, whose tokens reach checkout through
+  // onTokensUpdated. Deferred so it runs after the SDK's clear finishes.
+  onTokensCleared: () => {
+    if (typeof window === "undefined") return;
+    setTimeout(() => {
+      storefront.bootstrap().catch(console.error);
+    }, 0);
+  },
 };
+
+export const storefront = createTanStackStartStorefront(storefrontConfig);
+
+// Hosted Checkout defaults to production: run it in the SDK's environment
+export const checkoutEnvironment =
+  storefrontConfig.environment === Environment.Staging ? "staging" : "production";
 ```
+
+Browser analytics follows the session from the same two callbacks: see `analytics/`.
 
 ```tsx
 // components/storefront-bootstrap.tsx
 import { useEffect } from "react";
 import { initCheckout } from "@commercengine/checkout";
 import { destroyCheckout } from "@commercengine/checkout/react";
-import { storefront } from "@/lib/storefront";
+import { checkoutEnvironment, storefront } from "@/lib/storefront";
 
 export function StorefrontBootstrap() {
   useEffect(() => {
+    let active = true;
+
     const init = async () => {
-      await storefront.bootstrap();
+      // Rejects once if the API refused to refresh a stored session; the retry starts a new one
+      await storefront.bootstrap().catch(() => storefront.bootstrap());
 
       const sdk = storefront.clientStorefront();
       const accessToken = await sdk.getAccessToken();
       const refreshToken = await sdk.session.peekRefreshToken();
 
+      // Unmounted meanwhile (Strict Mode or hot reload): cleanup already ran
+      if (!active) return;
+
       initCheckout({
         storeId: import.meta.env.VITE_STORE_ID,
         apiKey: import.meta.env.VITE_API_KEY,
+        environment: checkoutEnvironment,
         authMode: "provided",
         accessToken: accessToken ?? undefined,
         refreshToken: refreshToken ?? undefined,
@@ -348,8 +384,11 @@ export function StorefrontBootstrap() {
         },
       });
     };
-    void init();
-    return () => destroyCheckout();
+    init().catch(console.error);
+    return () => {
+      active = false;
+      destroyCheckout();
+    };
   }, []);
   return null;
 }
@@ -364,14 +403,12 @@ Cloudflare Workers/workerd doesn't send a `User-Agent` header by default. The CE
 if (typeof window === "undefined") {
   const originalFetch = globalThis.fetch;
   globalThis.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
+    // init.headers replaces a Request's own headers, so start from whichever the call sends
     const headers = new Headers(
-      input instanceof Request ? input.headers : init?.headers
+      init?.headers ?? (input instanceof Request ? input.headers : undefined)
     );
     if (!headers.has("User-Agent")) {
       headers.set("User-Agent", "myapp/1.0");
-    }
-    if (input instanceof Request) {
-      return originalFetch(new Request(input, { headers }), init);
     }
     return originalFetch(input, { ...init, headers });
   };
@@ -385,6 +422,8 @@ if (typeof window === "undefined") {
 | CRITICAL | Importing `storefront.server.ts` in client code | Server storefront must only be imported in server functions — use the `.server.ts` file convention |
 | CRITICAL | Using `publicStorefront()` for session-bound operations | Use `serverStorefront()` from the server entry for auth/cart/wishlist |
 | HIGH | Missing bootstrap in root layout | Mount `StorefrontBootstrap` in `__root.tsx` |
+| HIGH | Root route without `<Scripts />` | Render `<HeadContent />` in `<head>` and `<Scripts />` at the end of `<body>`; without them the app never hydrates |
+| HIGH | Hosted Checkout keeps refused tokens after the SDK ends a session | Add the browser-only, deferred `onTokensCleared` above |
 | HIGH | Using `clientStorefront()` inside a `createServerFn` handler | Server functions run on the server — use `serverStorefront()` |
 | MEDIUM | Not excluding dynamic routes from pre-rendering | Add a `filter` in the prerender config to exclude search, user-specific, and API routes |
 | MEDIUM | Missing User-Agent on Cloudflare Workers | Patch global fetch to inject User-Agent header |

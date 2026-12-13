@@ -196,14 +196,14 @@ await seo.productMarkdownAvailable(slug);   // loads the route space — build/s
 |------|---------|-------------|
 | `/robots.txt` | Crawl policy; points at the sitemap | needs `robots: true` |
 | `/sitemap.xml` | Products + categories, sharded past 50k URLs | needs `sitemap: true` |
-| `/llms.txt` | Store summary and category index for AI agents | always |
-| `/sitemap.md` | Markdown index of every `.md` mirror | always |
-| `{productBase}/{slug}.md` | Markdown mirror of a PDP | always |
-| `{categoryBase}/{slug}.md` | Markdown mirror of a PLP | always |
+| `/llms.txt` | Store summary and category index for AI agents | on by default |
+| `/sitemap.md` | Markdown index of every `.md` mirror | on by default |
+| `{productBase}/{slug}.md` | Markdown mirror of a PDP | on by default |
+| `{categoryBase}/{slug}.md` | Markdown mirror of a PLP | on by default |
 
-The mirror paths follow your configured route bases, defaulting to `/products/{slug}.md` and `/category/{slug}.md`. Set `productBase` once and structured data, canonicals, `.md` alternates, `llms.txt`, sitemaps and the request handler's own matching all move together — there is no second place to keep in sync.
+The mirror paths follow your configured route bases, defaulting to `/products/{slug}.md` and `/category/{slug}.md`. Set `productBase` once and structured data, canonicals, `.md` alternates, `llms.txt`, sitemaps and the request handler's own matching all move together — there is no second place to keep in sync. The handler's `surfaces` option withdraws any of the four "on by default" rows (and search Markdown) when your app serves them itself.
 
-In server mode the same paths are also content-negotiated: a request for a PDP URL with `Accept: text/markdown` returns the mirror, with `Vary: Accept` set.
+In server mode the same paths are also content-negotiated: a request for a PDP URL with `Accept: text/markdown` returns the mirror, with `Vary: Accept` set. **Next.js is the exception:** `createNextjsSeoProxy` defaults `negotiateHtml` to `false`, because Next replaces the `Vary` header downstream and a shared cache could then serve Markdown to a browser. The `.md` URLs still work there.
 
 **`robots` and `sitemap` default to `false` in server mode** so the handler cannot silently shadow a route your app already owns. Pass `{ robots: true, sitemap: true }` to the adapter unless you serve those two yourself — see `references/deployment-modes.md`. Static mode is the opposite: `writeCommerceSeoAssets` emits both by default, and they are switched off with `includeRobots: false` / `includeSitemapXml: false`.
 
@@ -251,7 +251,9 @@ So a real production deploy on Vercel, Netlify or Cloudflare — or any host whe
 | CRITICAL | Five of six landing pages missing from the sitemap | A resolver returns one URL per product. Declare `routes.list` so discovery enumerates every page. |
 | HIGH | Every landing page declares the same canonical | Rendering without a hint answers with the *primary*. Pass the hint on `productPage` / `productHead` / `createProductMetadata` so each page is canonical to itself. |
 | HIGH | Page advertises a `.md` mirror that 404s | The page and the mirror are separate claims. Carry `markdown` on the hint from the CMS record the render already fetched, rather than probing the catalog per render. |
-| MEDIUM | Code reads `schema.offers.price` unconditionally | `ProductSchema.offers` is optional. A record whose `pricing` is `null` gets no `Offer`, no Markdown pricing section and no OG price tags. A product with variants prices each variant, and its OG price comes from the `is_default` variant. See `references/head-and-jsonld.md`. |
+| MEDIUM | Code reads `schema.offers.price` unconditionally | `ProductSchema.offers` is optional. A record whose `pricing` is `null` gets no `Offer`, no Markdown pricing section and no OG price tags. A product with variants is a `ProductGroup` whose offers sit on each variant, and its product-level pricing (and so its OG price) is the `is_default` variant's. See `references/head-and-jsonld.md`. |
+| MEDIUM | Expecting `BackOrder` or `preorder` availability | Availability comes from `stock_available` alone: `InStock` / `OutOfStock` in JSON-LD, `instock` / `outofstock` in Open Graph. Product and variant detail carry no backorder flag, so an out-of-stock product is published as out of stock even if the store accepts backorders. |
+| MEDIUM | Custom code reads `product.seo.title`, a variant's `name` or a `sku` as a string | All three can be `null` with storefront SDK 0.17. The package falls back on its own (title → product name; variant name → product name in JSON-LD, `-` in Markdown; SKU left out of JSON-LD, `-` in Markdown tables). Your `enrichProduct` hooks and templates need the same checks. |
 | MEDIUM | Prebuild script fails on CI with `ENOENT: .env.local` | `.env.local` is local-only; CI injects credentials into the environment. Make the file optional and fall back to `process.env`. |
 | MEDIUM | Sitemap lists products the storefront cannot render | Return `null` from `routes.product` to omit a product; the sitemap, `llms.txt`, and category listings all honour it. |
 

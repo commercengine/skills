@@ -30,15 +30,20 @@ const { data, error } = await sdk.customer.createAddress({
   business_name: null,
   nickname: null,
 });
+if (error) return showError(error.message);
+
 const addressId = data?.address?.id;
+if (!addressId) return showError("The address could not be saved.");
 
 // Step 2: Link to cart (sets both shipping and billing)
 const { data: cartData, error: cartErr, events } = await sdk.cart.updateCartAddress(
   { id: cartId },
   { shipping_address_id: addressId, billing_address_id: addressId }
 );
+if (cartErr) return showError(cartErr.message);
 // events: `Checkout Started`, returned on every address update (even an unchanged one).
-// Tracking checkout in the browser? Forward it — see `analytics/`
+// Tracking checkout in the browser? Send a copy from here when
+// findServerEvent(events, "Checkout Started") finds it, mapped with { events } — see `analytics/`
 ```
 
 ## Auto-Link on Checkout Open
@@ -95,9 +100,12 @@ After setting the address, verify the pincode is serviceable before proceeding:
 const { data, error } = await sdk.cart.checkPincodeDeliverability({
   delivery_pincode: "400001",
   cart_id: cartId,
+  fulfillment_type: "delivery", // required since 0.17 ("delivery" | "collect-in-store")
 });
 
-if (data?.is_serviceable) {
+if (error) {
+  // Couldn't check: let the user retry rather than treating it as unserviceable
+} else if (data.is_serviceable) {
   // Proceed to fulfillment options
 } else {
   // Show unserviceable message
@@ -187,4 +195,4 @@ await sdk.cart.updateFulfillmentPreference(
 
 ### Restore Existing Preference
 
-If the cart already has a `fulfillment_preference` (e.g., user refreshed the page), restore UI selections from it instead of auto-selecting. Check `cart.fulfillment_preference?.fulfillment_type` (the field is absent until a preference is set) and match shipment IDs against the fetched options.
+If the cart already has a `fulfillment_preference` (e.g., user refreshed the page), restore UI selections from it instead of auto-selecting. Check `cart.fulfillment_preference?.fulfillment_type` and match shipment IDs against the fetched options.

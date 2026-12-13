@@ -58,6 +58,7 @@ const { data, error, events } = await sdk.cart.updateCartAddress(
 const { data: fulfillment, error } = await sdk.cart.checkPincodeDeliverability({
   delivery_pincode: "400001",
   cart_id: cartId,
+  fulfillment_type: "delivery", // required since 0.17 ("delivery" | "collect-in-store")
 });
 // fulfillment.is_serviceable → boolean
 // fulfillment.unserviceable_items → items that can't be delivered
@@ -104,7 +105,8 @@ await sdk.cart.applyCoupon({ id: cartId }, { coupon_code: "SAVE20" });
 const { data: program } = await sdk.customer.getLoyaltyProgram(); // 404 when the store has no loyalty program
 const { data: loyalty } = await sdk.customer.getLoyaltyDetails();
 const { data: credit } = await sdk.customer.getCreditBalance();
-// program.loyalty_program.point_value, loyalty.loyalty.points_balance, credit.balance_amount (spendable)
+// program.loyalty_program.point_value, loyalty.loyalty?.points_balance (loyalty can be absent),
+// credit.balance_amount (spendable)
 
 // Apply loyalty points
 await sdk.cart.redeemLoyaltyPoints({ id: cartId }, { loyalty_point_redeemed: 500 });
@@ -132,7 +134,8 @@ const { data: order, error, events } = await sdk.order.createOrder({
     action: "paymentPage",
   },
 });
-// events: `Order Created` — forward it if you track in the browser (see `analytics/`)
+// events: `Order Created`. Tracking in the browser? Send a copy only when
+// findServerEvent(events, "Order Created") finds it, mapped with { events } (see `analytics/`)
 
 if (error) {
   // 409 `credit-balance-unavailable`: the credit balance can't be used right now. Nothing was placed; retry shortly
@@ -157,6 +160,13 @@ After the user returns from the payment gateway:
 ```typescript
 // Poll payment status — note: takes a string, not an object
 const { data: paymentStatus, error } = await sdk.order.getPaymentStatus(orderNumber);
+if (error) {
+  // Not a pending payment: a cancelled order has no payment status; any other error means the check failed
+  const { data: detail } = await sdk.order.getOrderDetails({ order_number: orderNumber });
+  return detail?.order.status === "cancelled"
+    ? showOrderStatus(orderNumber)
+    : showStatusUnavailable(orderNumber); // "Couldn't check your payment", with a retry
+}
 
 switch (paymentStatus.status) {
   case "success":
@@ -167,12 +177,22 @@ switch (paymentStatus.status) {
     // Still processing — poll again after delay
     setTimeout(() => pollPaymentStatus(orderNumber), 3000);
     break;
+  case "debit_scheduled":
+  case "collection_due":
+    // Placed on the customer's credit line: nothing to pay now
+    showOrderConfirmation(orderNumber);
+    break;
   case "failed":
     if (paymentStatus.is_retry_available) {
       showRetryPayment(orderNumber);
     } else {
       showPaymentFailed(orderNumber);
     }
+    break;
+  case "refund_initiated":
+  case "refunded":
+    // A refunded gateway order
+    showOrderStatus(orderNumber);
     break;
 }
 ```
@@ -193,6 +213,7 @@ if (paymentStatus.is_retry_available) {
       },
     }
   );
+  if (error) return showError(error.message);
   // Use data.payment_info to proceed (null for a manual method or bank transfer)
 }
 ```

@@ -9,7 +9,8 @@ Use this when implementing PDP option UI that behaves consistently across varian
 - Non-variant products can still render option-style UI from `attributes` for brand consistency.
 - Add to Cart is gated by valid variant resolution only for `has_variant: true`.
 - Option group rendering is driven by `variant_options` order and values.
-- Price comes from the resolved variant for `has_variant: true` (product-level `pricing` is `null` there), and any `pricing` can be `null` when none is configured. A selection without pricing is not addable.
+- Price comes from the resolved variant for `has_variant: true` (product-level `pricing` is only the default variant's), and any `pricing` can be `null` when none is configured. A selection without pricing is not addable.
+- Purchasability is `stock_available`. The catalog types have no `backorder` flag since storefront-sdk 0.17.
 
 ## TypeScript Reference
 
@@ -70,12 +71,9 @@ const normalizeAssociatedOption = (option: AssociatedOptionValue) => {
 const normalizeAttributeValues = (
   attr: Extract<ProductAttribute, { type: SupportedOptionType }>
 ): Omit<OptionDisplayValue, "isPurchasable">[] => {
+  // A color attribute's value is one { name, hexcode } object, not a list
   if (attr.type === "color") {
-    return attr.value.map((color) => ({
-      key: color.name,
-      label: color.name,
-      hexcode: color.hexcode,
-    }));
+    return [{ key: attr.value.name, label: attr.value.name, hexcode: attr.value.hexcode }];
   }
 
   return [{ key: attr.value, label: attr.value }];
@@ -106,8 +104,8 @@ const getVariantOption = (variant: Variant, optionKey: string): AssociatedOption
   return option.type === "color" || option.type === "single-select" ? option : null;
 };
 
-const isPurchasable = (stockAvailable: boolean, backorder?: boolean) =>
-  stockAvailable || Boolean(backorder);
+// Catalog types carry no `backorder` flag (storefront-sdk 0.17+): stock_available decides
+const isPurchasable = (entity: { stock_available: boolean }) => entity.stock_available;
 
 const matchesSelection = (variant: Variant, selection: Record<string, string>) =>
   Object.entries(selection).every(([key, expected]) => {
@@ -183,8 +181,7 @@ export function buildVariantOptionGroups(
         const candidateSelection = { ...selectedOptions, [option.key]: value.key };
         const isPurchasableForValue = product.variants.some((variant) => {
           return (
-            matchesSelection(variant, candidateSelection) &&
-            isPurchasable(variant.stock_available, variant.backorder)
+            matchesSelection(variant, candidateSelection) && isPurchasable(variant)
           );
         });
 
@@ -219,7 +216,7 @@ export function buildAttributeOptionGroups(
       selectable: false,
       values: normalizeAttributeValues(attr).map((value) => ({
         ...value,
-        isPurchasable: isPurchasable(product.stock_available, product.backorder),
+        isPurchasable: isPurchasable(product),
       })),
     }));
 }
@@ -256,8 +253,9 @@ export function getResolvedVariant(
   );
 }
 
-// `pricing` is null on a product with variants (pricing is per variant) and on any product or
-// variant with no pricing configured. Until the selection resolves, show the default variant's.
+// On a product with variants, product.pricing is the default variant's, not the selection's: read the
+// resolved variant's pricing, and the default variant's until the selection resolves. Any `pricing`
+// is null when none is configured.
 export function getDisplayPricing(
   product: Product,
   resolvedVariant: Variant | null
@@ -266,7 +264,7 @@ export function getDisplayPricing(
   return (resolvedVariant ?? getDefaultVariant(product))?.pricing ?? null;
 }
 
-// Quantity stepper rules live on pricing; the API defaults min and step to 1.
+// Quantity stepper rules live on pricing. min and step default to 1; `null` means no constraint.
 export function getQuantityRules(pricing: ProductPricing | null) {
   return {
     min: pricing?.min_order_quantity ?? 1,
@@ -277,13 +275,11 @@ export function getQuantityRules(pricing: ProductPricing | null) {
 
 export function canAddToCart(product: Product, resolvedVariant: Variant | null): boolean {
   if (!product.has_variant) {
-    return product.pricing !== null && isPurchasable(product.stock_available, product.backorder);
+    return product.pricing !== null && isPurchasable(product);
   }
 
   return (
-    resolvedVariant !== null &&
-    resolvedVariant.pricing !== null &&
-    isPurchasable(resolvedVariant.stock_available, resolvedVariant.backorder)
+    resolvedVariant !== null && resolvedVariant.pricing !== null && isPurchasable(resolvedVariant)
   );
 }
 
@@ -394,7 +390,7 @@ export function syncVariantUrlState(
 
 ## Pricing Rules
 
-- Never read `product.pricing.x` unguarded: it is `null` whenever `has_variant` is `true`, and on any product or variant with no pricing configured.
+- Never read `product.pricing.x` unguarded: it is `null` on any product or variant with no pricing configured, and when `has_variant` is `true` it is only the default variant's.
 - Display: the resolved variant's `pricing`, else the default variant's while the selection is incomplete. When it is `null`, render no price (never `0`).
-- Add to Cart: needs a resolved variant (variant products), stock (`stock_available` or `backorder`) and non-null `pricing`.
-- Quantity: `min_order_quantity`, `incremental_quantity` and `max_order_quantity` come from the same `pricing`.
+- Add to Cart: needs a resolved variant (variant products), `stock_available` and non-null `pricing`.
+- Quantity: `min_order_quantity`, `incremental_quantity` and `max_order_quantity` come from the same `pricing`. `null` means no constraint.

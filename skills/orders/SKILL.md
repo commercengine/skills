@@ -34,10 +34,16 @@ metadata:
 | Return detail | `sdk.order.getOrderReturnDetails({ order_number, return_number })` |
 | Upload return photos/videos | `sdk.order.uploadOrderReturnAttachments({ order_number, return_number }, { images, videos })` |
 | Cancel return | `sdk.order.cancelOrderReturn({ order_number, return_number }, { reason })` |
+| List invoices | `sdk.order.listOrderInvoices({ order_number })` → `data.invoices` |
+| Invoice detail | `sdk.order.getInvoice({ invoice_number })` → `data.invoice` |
+| Download invoice PDF | `sdk.order.downloadInvoice({ invoice_number }, { with_layout? })` → `Blob` |
+| Shipment invoice | `sdk.order.getShipmentInvoice({ reference_number })` / `downloadShipmentInvoice({ reference_number }, { invoice_source?, with_layout? })` |
+| List credit notes | `sdk.order.listOrderCreditNotes({ order_number })` → `data.credit_notes` |
+| Download credit note PDF | `sdk.order.downloadCreditNote({ number })` → `Blob` |
 
 > **Note**: Customers can **cancel** an order within the cancellation window (`is_cancellation_allowed`), and **request a return or replacement** of delivered items on shipments with `is_return_allowed: true`. A return request starts `created`; the store approves or rejects it, and its detail links the return order, the replacement order and any refunds.
 
-> **`events`**: `createOrder` and `cancelOrder` return `ApiResult<T, StorefrontResponseEvent>`: `{ data, error, events }`. `events` holds `Order Created` / `Order Cancelled` with a server-issued `event_id` (empty on an error, or when a cancel changed nothing). To track these in the browser, forward `events` to `@commercengine/analytics` — see `analytics/`. Test doubles for these methods must include `events` (for example `events: []`).
+> **`events`**: `createOrder` and `cancelOrder` return `ApiResult<T, StorefrontResponseEvent>`: `{ data, error, events }`. `events` holds `Order Created` / `Order Cancelled` with a server-issued `event_id` (empty on an error, or when a cancel changed nothing). To track these in the browser, send a copy only when `findServerEvent(events, name)` (from `@commercengine/analytics`) finds the entry, and map it with `{ events }` so the copies dedupe. With Hosted Checkout, forward its `onAnalyticsEvent` instead (`tracker.fromCheckout`). Setup is in `analytics/`. Test doubles for these methods must include `events` (for example `events: []`).
 
 ## Decision Tree
 
@@ -68,9 +74,14 @@ User Request
     │   ├─ Check is_cancellation_allowed first
     │   └─ sdk.order.cancelOrder({ order_number }, { ... })
     │
+    ├─ "Invoice" / "Download invoice" / "Credit note"
+    │   ├─ sdk.order.listOrderInvoices({ order_number }) → invoice_number
+    │   ├─ sdk.order.downloadInvoice({ invoice_number }) → PDF Blob
+    │   └─ sdk.order.listOrderCreditNotes({ order_number }) → downloadCreditNote({ number })
+    │
     └─ "Return" / "Replace item"
         ├─ Check the shipment's is_return_allowed first
-        └─ sdk.order.createOrderReturn({ order_number }, { requested_settlement, items })
+        └─ sdk.order.createOrderReturn({ order_number }, { requested_settlement, items }) — each item needs return_reason
 ```
 
 ## Order Statuses
@@ -100,10 +111,14 @@ User Request
 |--------|-------------|--------|
 | `pending` | Payment not yet processed | Poll again after delay |
 | `partially_paid` | Part of a bank transfer or credit balance is settled | Poll again, or show as pending |
-| `success` | Payment successful (stays `success` once refunded) | Show confirmation |
-| `failed` | Payment failed | Check `is_retry_available` |
+| `success` | Payment successful | Show confirmation |
+| `failed` | Payment failed (also a payment request cancelled with nothing paid) | Check `is_retry_available` |
+| `debit_scheduled` / `collection_due` | Placed on the customer's credit line (to be debited by NACH mandate, or collected later) | Show confirmation; stop polling |
+| `refund_initiated` / `refunded` | A refunded gateway order | Show the order's status; stop polling |
 
-`order.payment_status` (on the order itself) can also be `refund_initiated` / `refunded` (refunds covering what was paid are on their way, or done), `debit_scheduled` / `collection_due` (on the customer's credit line: to be debited by NACH mandate, or collected later) and `manual_review`. Payment records from `listOrderPayments` add `initiated`, `settled`, `unsettled` and `partially_settled`.
+Poll every 2–3 seconds until the status leaves `pending` / `partially_paid`. A cancelled order has no payment status: the request fails with the `validation-error` code. The last two rows are new in 0.17's types.
+
+`order.payment_status` (on the order itself) uses `OrderPaymentStatus`: the values above plus `manual_review`, `settled`, `unsettled` and `partially_settled`. Payment records from `listOrderPayments` add `initiated`, and `forfeited` on refund records.
 
 ## Refund Statuses
 
@@ -137,7 +152,7 @@ const { data: order, error, events } = await sdk.order.createOrder({
     action: "paymentPage",
   },
 });
-// events: `Order Created` → forward to @commercengine/analytics if you track in the browser
+// events: `Order Created` (see the `events` note above)
 
 if (!error && order.payment_required && order.payment_info) {
   // Use payment_info to redirect or handle payment flow.
@@ -155,10 +170,12 @@ const { data, error } = await sdk.order.listOrders({
 });
 
 // data.orders → OrderList[] (summary view)
-// data.pagination → { total_records, total_pages, next_page }
+// data.pagination → { total_records, total_pages, limit, previous_page, next_page }
 ```
 
 Order items (`order.order_items` on the detail) have no `slug` since 0.16: use `product_slug`, which can be `null`. `product_name`, `product_type`, `product_image_url` and `price_including_tax` can be `null` too.
+
+**Totals and tax (0.17).** `grand_total` is rounded down to a whole currency unit, with the adjustment in `round_off`. Store credit comes off `to_be_paid`, not `grand_total`. For a tax breakdown, order items carry `tax_lines` (`GoodsTaxLine[]`: `quantity`, `rate`, `taxable_value`, `tax`, as decimal strings), and orders and shipments carry `charge_tax_lines` (shipping and handling) and `round_off`.
 
 ### Poll Payment Status
 
@@ -166,7 +183,13 @@ Order items (`order.order_items` on the detail) have no `slug` since 0.16: use `
 async function pollPaymentStatus(orderNumber: string, attempt = 0) {
   // Note: getPaymentStatus takes a string, not an object
   const { data, error } = await sdk.order.getPaymentStatus(orderNumber);
-  if (error) return showPaymentPending(orderNumber);
+  if (error) {
+    // Not a pending payment: a cancelled order has no payment status; any other error means the check failed
+    const { data: detail } = await sdk.order.getOrderDetails({ order_number: orderNumber });
+    return detail?.order.status === "cancelled"
+      ? showOrderStatus(orderNumber)
+      : showStatusUnavailable(orderNumber); // "Couldn't check your payment", with a retry
+  }
 
   if (data.status === "pending" || data.status === "partially_paid") {
     // Gateway payments resolve in seconds; bank transfers and credit balance
@@ -176,8 +199,10 @@ async function pollPaymentStatus(orderNumber: string, attempt = 0) {
     return;
   }
 
-  if (data.status === "success") {
-    showConfirmation(orderNumber);
+  if (data.status === "success" || data.status === "debit_scheduled" || data.status === "collection_due") {
+    showConfirmation(orderNumber); // paid, or placed on the customer's credit line
+  } else if (data.status === "refund_initiated" || data.status === "refunded") {
+    showOrderStatus(orderNumber);
   } else if (data.is_retry_available) {
     showRetryOption(orderNumber);
   } else {
@@ -194,13 +219,15 @@ const { data, error } = await sdk.order.retryOrderPayment(
   { order_number: orderNumber },
   { payment_method: paymentMethod } // same shapes as createOrder
 );
+if (error) return showError(error.message);
 // data.payment_info is null for a manual method or a bank transfer
 
 // Or pay part of what is left with another method (split payment)
-const { data: part } = await sdk.order.createOrderPaymentRequest(
+const { data: part, error: partError } = await sdk.order.createOrderPaymentRequest(
   { order_number: orderNumber },
   { amount: 500, payment_method: paymentMethod }
 );
+if (partError) return showError(partError.message);
 // part.pending_amount → what can still be requested; part.payments → all payment records
 ```
 
@@ -235,31 +262,44 @@ The refund follows `cancellation_refund_details.payment_mode` whatever `refund_m
 ### Request a Return
 
 ```typescript
-const { data: shipmentData } = await sdk.order.listOrderShipments({ order_number: orderNumber });
-const shipment = shipmentData?.shipments?.find((s) => s.is_return_allowed);
+// shipmentNumber, productId, variantId (null without variants) = the line the shopper chose
+const { data: shipmentData, error: shipmentError } = await sdk.order.listOrderShipments({
+  order_number: orderNumber,
+});
+if (shipmentError) return showError(shipmentError.message);
 
-if (shipment?.reference_number) {
+const shipment = shipmentData?.shipments?.find((s) => s.reference_number === shipmentNumber);
+const line = shipment?.shipment_items.find(
+  (item) => item.product_id === productId && item.variant_id === variantId
+);
+// A refund covers paid units only: free units on the line can be replaced, not refunded
+const refundable = line ? Math.max(line.allowed_return_quantity - line.free_quantity, 0) : 0;
+
+if (shipment && line && refundable > 0) {
   const { data, error } = await sdk.order.createOrderReturn(
     { order_number: orderNumber },
     {
-      requested_settlement: "refund", // or "replacement"
+      requested_settlement: "refund", // or "replacement", up to line.allowed_return_quantity
       items: [
         {
           shipment_number: shipment.reference_number, // the shipment's reference_number
-          product_id: "prod_123",
-          variant_id: null,
-          quantity: 1,
+          product_id: line.product_id,
+          variant_id: line.variant_id,
+          quantity: 1, // up to refundable
           return_reason: "Product arrived damaged",
         },
       ],
     }
   );
-  // data.order_return → { request_number, status: "created", ... }
+  if (error) return showError(error.message);
+  // data.order_return → { request_number, status: "created", resolution: "refund", items, ... }
   // Then optionally: uploadOrderReturnAttachments({ order_number, return_number: request_number }, { images, videos })
 }
 ```
 
-Return statuses: `created`, `approved`, `rejected`, `complete`, `cancelled`.
+`allowed_return_quantity` is what the shipment can still take for that product and variant: its paid (`quantity`) and free (`free_quantity`) units, less the units in earlier requests that weren't cancelled. It is `0` unless the shipment's `is_return_allowed` is `true` (delivered, inside the return window). A replacement can cover all of it. A refund covers paid units only, so a line of free units alone can be replaced but not refunded.
+
+`return_reason` is required on every item since 0.17. Return statuses: `created`, `approved`, `rejected`, `cancelled` (0.17 removed `complete`). `resolution` is `"refund"` or `"replacement"`; `approved_at` and `rejected_at` are `null` until then. `getOrderReturnDetails` returns `data.order_return` with, in addition, `return_order`, `replacement_order` (can be `null`), `refund` (an array) and the uploaded `attachments` (`images`, `videos`).
 
 ### Shipment Tracking
 
@@ -270,11 +310,40 @@ const { data, error } = await sdk.order.listOrderShipments({
 
 data?.shipments?.forEach((shipment) => {
   console.log(shipment.status);        // "shipped", "delivered", etc.
+  // These can be null: guard before rendering a link
   console.log(shipment.tracking_url);  // Courier tracking link
   console.log(shipment.awb_no);        // Air waybill number
   console.log(shipment.eta_delivery);  // Estimated delivery date
 });
 ```
+
+`courier_company_name`, `tracking_url`, `awb_no`, `eta_delivery`, `shipped_date` and `delivered_date` are `string | null`. Collect-in-store shipments move through `sent_to_store` and `ready_to_collect`.
+
+### Invoices and Credit Notes
+
+```typescript
+// Commerce Engine-issued invoices of the order (seller and external invoices aren't listed).
+// Reading never issues an invoice: an order without one returns an empty list.
+const { data, error } = await sdk.order.listOrderInvoices({ order_number: "ORD-10023" });
+if (error) return showError(error.message);
+
+for (const invoice of data.invoices) {
+  console.log(invoice.invoice_number, invoice.invoice_date, invoice.grand_total);
+}
+
+// Download as PDF. Pass the number exactly as issued, slashes included: the SDK encodes it
+const { data: pdf, error: pdfError } = await sdk.order.downloadInvoice({
+  invoice_number: "INV/2024-25/000123",
+});
+if (pdfError) return showError(pdfError.message);
+
+const url = URL.createObjectURL(pdf); // data is a Blob
+window.open(url);
+```
+
+- **Per shipment:** `getShipmentInvoice({ reference_number })` → `data.invoice` (404 when none was issued for the shipment), and `downloadShipmentInvoice({ reference_number }, { invoice_source })`, where `invoice_source` is `"default"` or `"seller"` (omit it for the preferred source).
+- **Credit notes:** `listOrderCreditNotes({ order_number })` → `data.credit_notes`, then `downloadCreditNote({ number })`. They are issued on approved returns or cancellation of invoiced goods; a payment refund alone doesn't create one. The list is empty when the order has none.
+- An invoice (`OrderInvoiceDetail`) has `items`, `tax_summary` rows (`tax_rate`, `taxable_value`, `tax`, `cgst`, `sgst`, `utgst`, `igst`), `charge_tax_lines` and `round_off`.
 
 ## Common Pitfalls
 
@@ -284,14 +353,18 @@ data?.shipments?.forEach((shipment) => {
 | HIGH | Not polling payment status | After gateway redirect, always poll `getPaymentStatus()` |
 | HIGH | Showing cancel button when not allowed | Check `is_cancellation_allowed` from order detail first |
 | HIGH | `refund_mode: "original_payment_mode"` | The values are hyphenated: `"original-payment-mode"` or `"bank-transfer"`. Send `bank_account_id` when the refund goes by bank transfer |
-| HIGH | Status `switch` written for older SDKs | 0.16 added order statuses (`payment_failed`, `processing`, `sent_to_store`, `ready_to_collect`, `schedule_requested`, `lost`), payment statuses (`refund_initiated`, `refunded`, `manual_review`, `collection_due`, `debit_scheduled`) and refund statuses (`refund_initiated`, `initiated`, `manual_review`, `forfeited`). Refund `status` lost `approved`, and refund `payment_mode` lost `nach-mandate` and gained `manual` |
+| HIGH | Status `switch` written for older SDKs | 0.16 added order statuses (`payment_failed`, `processing`, `sent_to_store`, `ready_to_collect`, `schedule_requested`, `lost`), payment statuses (`refund_initiated`, `refunded`, `manual_review`, `collection_due`, `debit_scheduled`) and refund statuses (`refund_initiated`, `initiated`, `manual_review`, `forfeited`). Refund `status` lost `approved`, and refund `payment_mode` lost `nach-mandate` and gained `manual`. 0.17: `getPaymentStatus` adds `debit_scheduled`, `collection_due`, `refunded` and `refund_initiated`; `order.payment_status` adds `settled`, `unsettled` and `partially_settled`; return `status` loses `complete` |
+| HIGH | Return items without `return_reason` | Required on every item since 0.17 |
+| HIGH | Polling `getPaymentStatus` until `success` or `failed` only | Credit-line orders report `debit_scheduled` / `collection_due` and refunded ones `refunded` / `refund_initiated`: stop polling on those too |
 | HIGH | Test doubles for `createOrder` / `cancelOrder` without `events` | Their result type requires `events` (use `events: []`) |
 | MEDIUM | Reading `slug` on order items | Removed in 0.16 — use `product_slug` (nullable) |
 | MEDIUM | Assuming `payment_info` is always set | `null` when no gateway payment starts (nothing to pay, credit line, manual method, bank transfer) |
 | MEDIUM | Not handling multiple shipments | One order can have multiple shipments — iterate `data.shipments` |
+| MEDIUM | Rendering `tracking_url` / `awb_no` unguarded | Both are `string \| null` since 0.17: render the link only when set |
+| MEDIUM | URL-encoding an invoice number yourself | Pass it as issued (`INV/2024-25/000123`), slashes included: the SDK encodes it for the URL |
 | MEDIUM | Missing `return_url` | Must provide `return_url` for payment gateway callback |
 | MEDIUM | Offering returns on every shipment | Only shipments with `is_return_allowed: true` can be returned; the store approves or rejects each request |
-| LOW | Not filtering orders by status | Use `status[]` query param to show relevant orders per tab |
+| LOW | Not filtering orders by status | Pass `listOrders({ status: ["shipped", "partially_shipped"] })` per tab (sent comma-separated; `"live"` means orders awaiting completion) |
 
 ## See Also
 

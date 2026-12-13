@@ -217,7 +217,7 @@ diagnostics: (event) => console.info("[commerce-ai]", event.code, event.message 
 | `rollback` | A failure part-way through; everything was unregistered |
 | `aborted` | Cancelled through `config.signal`; everything was unregistered |
 
-`message` is always a printable string, so a single console line never requires narrowing `error` first.
+`message` is a printable string wherever there is one (`unsupported`, `rollback`, `aborted`), so a single console line never requires narrowing `error` first. `registered` and `registered:N` carry no message, hence the `?? ""`.
 
 **Wire diagnostics in development on every app.** Without them, "did registration happen?" is unanswerable without probing globals — and that silence is exactly what lets a registration bug survive typecheck, build, lint, and a Lighthouse audit.
 
@@ -244,7 +244,7 @@ Everything draft-specific is confined to one module, so churn is a change to one
 | CRITICAL | Aborting in the quick start | `registration?.abort()` immediately after registering unregisters everything you just installed. It belongs in a cleanup function. |
 | HIGH | `InvalidStateError: Duplicate tool name` in dev | Two overlapping registrations. Pass `config.signal` so the stale pass is cancelled rather than left live. See "Two Signals". |
 | HIGH | Agent gets a 404 for a product that exists | The CMS slug reached the catalog untranslated. Supply `resolveProductRoute`. |
-| MEDIUM | Treating `price: null` as free or as a failure | A catalog record without pricing returns `null` for `price`, `currency` and the ordering-quantity fields. A product with variants prices each variant, so read `variants[].price`. See `references/tools.md`. |
+| MEDIUM | Treating `price: null` as free or as a failure | A catalog record without pricing returns `null` for `price`, `currency` and the ordering-quantity fields. For a product with variants, the top-level price is the default variant's: read `variants[].price` for the others. `sku` and a variant's `name` can also be `null` (storefront SDK 0.17). See `references/tools.md`. |
 | MEDIUM | Cart tools missing with no error | The storefront exposes no `clientStorefront()` / `session()` accessor, so `session` resolved to `null`. Four catalog tools register and nothing complains. |
 
 ## See Also

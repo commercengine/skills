@@ -15,7 +15,9 @@ Every tool, what gates it, and the shapes it returns.
 
 All four are annotated `readOnlyHint: true` and `untrustedContentHint: true` — the latter marks catalog copy as merchant-controlled text an agent should not treat as instructions.
 
-**Price fields can be `null`.** Catalog `pricing` is nullable, and a record without it does not fail the tool: its `price` and `currency` are `null`, and so are `listPrice` and the ordering rules (`minOrderQuantity`, `maxOrderQuantity`, `incrementalQuantity`) where the result has them. A product with variants has no product-level pricing, so `get_product` returns `price: null` at the top while each entry in `variants[]` carries its own `price` and `currency`. In `search_products` and `browse_store` results, `url` is `null` when no route resolves, including an item with no slug and no custom `routes.product`.
+**Price fields can be `null`.** Catalog `pricing` is nullable, and a record without it does not fail the tool: its `price` and `currency` are `null`, and so are `listPrice` and the ordering rules (`minOrderQuantity`, `maxOrderQuantity`, `incrementalQuantity`) where the result has them. For a product with variants, `get_product`'s top-level `price` and `currency` are the default variant's, and each entry in `variants[]` carries its own. In `search_products` and `browse_store` results, `url` is `null` when no route resolves, including an item with no slug and no custom `routes.product`.
+
+**`sku` and variant `name` can be `null` too.** The tools pass catalog values through, and with storefront SDK 0.17 `sku` is nullable on products, variants and listed items, and a variant's `name` is nullable. A `search_products` / `browse_store` result's `name` is always a string (it is built from the product name), but `get_product`'s `variants[].name` and `get_variant`'s `name` may be `null`.
 
 ### Cart — requires `session`
 
@@ -86,6 +88,8 @@ type CommerceAiResult<T> =
 
 That distinction is the difference between a helpful retry and a doubled order.
 
+The call kind only matters for failures that a repeat could fix: no ready session, a `5XX`, or a catalog that could not be reached (`catalog_unavailable`). A failure that would recur unchanged — not found, invalid input, a quantity the ordering rules reject, a free promotional line — is `retryable: false` whatever the call kind.
+
 Upstream messages are capped so a verbose API error cannot flood the agent's context.
 
 ## Session Ownership
@@ -101,11 +105,12 @@ The Storefront SDK owns the session. The agent tools read it; they never mint on
 Tools are grouped into modules. Add a capability without forking:
 
 ```typescript
-import { createCommerceAiTools, type CommerceAiToolModule } from "@commercengine/ai";
+import type { CommerceAiToolModule } from "@commercengine/ai";
+import { registerCommerceWebMcp } from "@commercengine/ai/webmcp";
 
 const giftingModule: CommerceAiToolModule = {
   name: "gifting",
-  build(context) {
+  create(context) {
     if (!context.checkout) return [];   // gate on a capability, like the built-ins
     return [{
       name: "add_gift_note",
@@ -127,6 +132,7 @@ registerCommerceWebMcp({ ...config, extraModules: [giftingModule] });
 
 - `extraModules` appends to the defaults — the common case.
 - `modules` replaces them outright, to drop a capability or reorder tools.
+- `createCommerceAiTools(config)` from `@commercengine/ai` builds the same tool list without a DOM, for unit tests.
 
 A module returning `[]` is how gating works: no capability, no tool, no error.
 

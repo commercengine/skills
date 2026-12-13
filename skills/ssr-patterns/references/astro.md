@@ -59,10 +59,16 @@ The `@commercengine/storefront/astro/server` entry is isolated from the client e
   <body>
     <slot />
 
-    <script type="module">
+    <script>
       import { storefront } from "../lib/storefront";
 
-      const run = () => void storefront.bootstrap().catch(console.error);
+      // Rejects once if the API refuses to refresh a stored session (the SDK clears it);
+      // the retry starts a new anonymous session.
+      const run = () =>
+        void storefront
+          .bootstrap()
+          .catch(() => storefront.bootstrap())
+          .catch(console.error);
 
       document.addEventListener("astro:page-load", run);
       run();
@@ -70,6 +76,8 @@ The `@commercengine/storefront/astro/server` entry is isolated from the client e
   </body>
 </html>
 ```
+
+Use a plain `<script>` with no attributes. Astro does not process a `<script>` that has any attribute other than `src` (`type="module"` included): its imports are not bundled and `import.meta.env` is not replaced, so the bootstrap never runs.
 
 `astro:page-load` is important because Astro's `ClientRouter` runs bundled scripts once and then swaps pages on later navigations.
 
@@ -185,45 +193,63 @@ import { serverStorefront } from "./lib/server-storefront";
 
 export const onRequest = defineMiddleware(async (context, next) => {
   const sdk = serverStorefront.serverStorefront(context.cookies);
-  const userId = await sdk.session.peekUserId();
+  const user = await sdk.session.peekUserInfo();
 
-  if (context.url.pathname.startsWith("/account") && !userId) {
+  // Anonymous and signed-out visitors have a user id too: check the login state.
+  // This routes the page; the account calls themselves still need a signed-in session.
+  if (context.url.pathname.startsWith("/account") && !user?.isLoggedIn) {
     return context.redirect("/login");
   }
 
-  context.locals.userId = userId;
+  context.locals.userId = user?.id ?? null;
   return next();
 });
 ```
 
 ## Hosted Checkout + Astro
 
+Add the token callbacks to the browser factory only. `server-storefront.ts` keeps building from the plain `storefrontConfig`, so they never run on the server.
+
 ```typescript
-// src/lib/storefront-config.ts — add onTokensUpdated
-export const storefrontConfig: AstroStorefrontConfig = {
-  storeId: import.meta.env.PUBLIC_STORE_ID,
-  apiKey: import.meta.env.PUBLIC_API_KEY,
-  environment: Environment.Staging,
-  tokenStorageOptions: { prefix: "myapp_" },
+// src/lib/storefront.ts — add onTokensUpdated, onTokensCleared and checkoutEnvironment
+import { Environment } from "@commercengine/storefront";
+import { createAstroStorefront } from "@commercengine/storefront/astro";
+import { storefrontConfig } from "./storefront-config";
+
+export const storefront = createAstroStorefront({
+  ...storefrontConfig,
   onTokensUpdated: (accessToken, refreshToken) => {
-    if (typeof window !== "undefined") {
-      void import("@commercengine/checkout").then(({ getCheckout }) => {
-        getCheckout().updateTokens(accessToken, refreshToken);
-      });
-    }
+    void import("@commercengine/checkout").then(({ getCheckout }) => {
+      getCheckout().updateTokens(accessToken, refreshToken);
+    });
   },
-};
+  // The API refused a refresh and the SDK cleared the session. Checkout still holds the
+  // refused pair: start a new anonymous session, whose tokens reach checkout through
+  // onTokensUpdated. Deferred so it runs after the SDK's clear finishes.
+  onTokensCleared: () => {
+    setTimeout(() => {
+      storefront.bootstrap().catch(console.error);
+    }, 0);
+  },
+});
+
+// Hosted Checkout defaults to production: run it in the SDK's environment
+export const checkoutEnvironment =
+  storefrontConfig.environment === Environment.Staging ? "staging" : "production";
 ```
+
+Browser analytics follows the session from the same two callbacks: see `analytics/`.
 
 Bootstrap checkout after the storefront session is established:
 
 ```astro
-<script type="module">
-  import { storefront } from "../lib/storefront";
+<script>
+  import { checkoutEnvironment, storefront } from "../lib/storefront";
   import { initCheckout } from "@commercengine/checkout";
 
   async function init() {
-    await storefront.bootstrap();
+    // Rejects once if the API refused to refresh a stored session; the retry starts a new one
+    await storefront.bootstrap().catch(() => storefront.bootstrap());
 
     const sdk = storefront.clientStorefront();
     const accessToken = await sdk.getAccessToken();
@@ -232,6 +258,7 @@ Bootstrap checkout after the storefront session is established:
     initCheckout({
       storeId: import.meta.env.PUBLIC_STORE_ID,
       apiKey: import.meta.env.PUBLIC_API_KEY,
+      environment: checkoutEnvironment,
       authMode: "provided",
       accessToken: accessToken ?? undefined,
       refreshToken: refreshToken ?? undefined,
@@ -241,10 +268,19 @@ Bootstrap checkout after the storefront session is established:
     });
   }
 
-  document.addEventListener("astro:page-load", () => void init());
-  void init();
+  const run = () => void init().catch(console.error);
+
+  // One start per page: <ClientRouter /> fires astro:page-load on the first load and after
+  // each navigation, and without it the event never fires.
+  if (document.querySelector('meta[name="astro-view-transitions-enabled"]')) {
+    document.addEventListener("astro:page-load", run);
+  } else {
+    run();
+  }
 </script>
 ```
+
+`initCheckout()` replaces any checkout already running, so start it once per page. The bootstrap-only script in step 4 can keep both triggers, because `bootstrap()` is deduplicated.
 
 ## Common Pitfalls
 
@@ -253,5 +289,7 @@ Bootstrap checkout after the storefront session is established:
 | CRITICAL | Using `publicStorefront()` for cart/auth/order flows | Use `serverStorefront(cookies)` on server or `clientStorefront()` in browser |
 | CRITICAL | Importing `server-storefront.ts` in client scripts | Server storefront must only be used in `.astro` frontmatter, API routes, or middleware |
 | HIGH | Missing bootstrap in root layout | Add bootstrap script with `astro:page-load` listener |
+| HIGH | `<script type="module">` (or any attribute but `src`) around SDK imports | Use a plain `<script>` so Astro bundles it |
+| HIGH | Hosted Checkout keeps refused tokens after the SDK ends a session | Add the deferred `onTokensCleared` to the browser factory |
 | HIGH | Forgetting to pass `Astro.cookies` to `serverStorefront()` | Always pass `Astro.cookies` or `context.cookies` — there is no global cookie access |
 | MEDIUM | Using `ssr-utils` directly instead of the first-party wrapper | Use `@commercengine/storefront/astro` and `/astro/server` |

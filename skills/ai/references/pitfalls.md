@@ -99,7 +99,7 @@ diagnostics: import.meta.env.DEV
 
 Without it, "are the tools live?" requires probing globals in a flag-enabled browser. With it, it is a glance at the console. The registration bug above survived every automated check precisely because the affected app passed no diagnostics.
 
-`message` is always printable, so logging never requires narrowing `error` first.
+`message` is printable wherever it is present, so logging never requires narrowing `error` first. Success codes (`registered`, `registered:N`) carry none, which is why the line above falls back to `""`.
 
 ### Expecting instant availability
 
@@ -107,7 +107,7 @@ There is no readiness event. Tools appear after hydration, plus any lazy chunks,
 
 ### Reading `price: null` as free
 
-A catalog record without pricing returns `null` for `price`, `currency` and the ordering-rule fields instead of failing. For a product with variants that is the normal case at the product level: each `variants[]` entry carries the price. Custom modules and prompts should treat `null` as "no price here", never as zero.
+A catalog record without pricing returns `null` for `price`, `currency` and the ordering-rule fields instead of failing. For a product with variants, the top-level price is the default variant's, and each `variants[]` entry carries its own. Custom modules and prompts should treat `null` as "no price here", never as zero. The same goes for `sku` and a variant's `name`, which storefront SDK 0.17 also types as nullable.
 
 ### Re-serializing tool output
 

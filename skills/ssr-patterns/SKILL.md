@@ -46,6 +46,8 @@ All first-party SSR wrappers follow the same three-accessor pattern (Next.js, Ta
 
 SSR apps **must** call `storefront.bootstrap()` on the client (root layout mount) before later `serverStorefront()` reads depend on cookie continuity. Without it, session continuity is not guaranteed. See each framework's reference for the exact bootstrap pattern.
 
+Since storefront-sdk 0.17, a refresh the API refuses (400, 401 or 403) ends the session: the SDK clears the stored tokens and calls `onTokensCleared`, and that `bootstrap()` call rejects. Retry it once; the retry starts a new anonymous session. See `references/token-management.md`.
+
 ### Pre-rendering for SEO & Initial Load
 
 Use `publicStorefront()` in route loaders (TanStack Start) or `generateStaticParams` / Server Components (Next.js) to pre-render catalog pages. This gives you excellent SEO and fast initial page loads:
@@ -101,18 +103,27 @@ All imports above are subpaths of `@commercengine/storefront`. See the framework
 
 ## Hosted Checkout + SSR
 
-When using Hosted Checkout with an SSR framework, the Storefront SDK remains the session owner. Wire `onTokensUpdated` in the storefront config so checkout stays in sync on the client side:
+When using Hosted Checkout with an SSR framework, the Storefront SDK remains the session owner. Wire `onTokensUpdated` in the storefront config so checkout stays in sync on the client side, and `onTokensCleared` so a session the SDK ended after a refused refresh is replaced by a new anonymous one (checkout has no call to drop the refused tokens; the new pair reaches it through `onTokensUpdated`):
 
 ```typescript
-// In storefront config (every framework)
-onTokensUpdated: (accessToken, refreshToken) => {
+// In storefront config (every framework; top-level properties, not under `session`)
+onTokensUpdated: (accessToken: string, refreshToken: string) => {
   if (typeof window !== "undefined") {
     void import("@commercengine/checkout").then(({ getCheckout }) => {
       getCheckout().updateTokens(accessToken, refreshToken);
     });
   }
 },
+onTokensCleared: () => {
+  if (typeof window === "undefined") return;
+  // Deferred so it runs after the SDK's clear finishes
+  setTimeout(() => {
+    storefront.bootstrap().catch(console.error);
+  }, 0);
+},
 ```
+
+The wrappers pass these callbacks to every session SDK they build, the server's included, hence the `window` checks. Alternatively, add them only to the browser factory's config (Astro, SvelteKit and TanStack Start keep the server factory separate). Browser analytics follows the session from the same two callbacks: see `analytics/`.
 
 Then initialize checkout in the bootstrap/initializer component after `storefront.bootstrap()` completes. No provider wrapper needed — `initCheckout` is called once and `useCheckout()` works globally.
 
@@ -121,7 +132,8 @@ Then initialize checkout in the bootstrap/initializer component after `storefron
 ```tsx
 useEffect(() => {
   const init = async () => {
-    await storefront.bootstrap();
+    // Rejects once if the API refused to refresh a stored session; the retry starts a new one
+    await storefront.bootstrap().catch(() => storefront.bootstrap());
 
     const sdk = storefront.clientStorefront();
     const accessToken = await sdk.getAccessToken();
@@ -150,6 +162,7 @@ useEffect(() => {
 | CRITICAL | Using `publicStorefront()` for cart, auth, customer, order, or payment flows | Use the session accessor (`serverStorefront()` on server, `clientStorefront()` on client) |
 | CRITICAL | Using `clientStorefront()` on the server | Use the server accessor — `clientStorefront()` throws on the server |
 | HIGH | Missing bootstrap component in root layout | Mount a client component calling `storefront.bootstrap()` once in the root layout |
+| HIGH | Hosted Checkout keeps refused tokens after the SDK ends a session | Add a browser-only, deferred `onTokensCleared` that calls `storefront.bootstrap()` |
 | HIGH | Bootstrapping anonymous auth in SSG/pre-render code | Use `publicStorefront()` instead — pre-render code must not create sessions |
 | MEDIUM | Fetching session-aware data in the root layout | Move it into a request-aware boundary and use the server accessor |
 | MEDIUM | Server action returns only `data` from a cart, order or wishlist mutation | Return `events` too when the page tracks analytics, so the browser copy of each event can deduplicate. See `analytics/` |

@@ -11,7 +11,7 @@ export const commerceSeo = defineCommerceSeoConfig({
   site: {
     name: "Acme",                        // required
     url: "https://acme.example",         // required — bare origin, no path
-    brandName: "Acme",                   // schema.org brand; defaults to `name`
+    brandName: "Acme",                   // schema.org Brand on products; no Brand when omitted
     description: "Small-batch goods.",   // used in llms.txt and WebSite schema
     logoUrl: "https://acme.example/logo.png",
     locale: "en_US",
@@ -146,6 +146,8 @@ createCommerceSeo({
 
 Each hook runs **once** per head build. Returning `{}` (or omitting a field) keeps the generated value.
 
+A hook receives the catalog record as it is, so read nullable fields with a check: `product.seo` can be `null` (and so can its `title` and `description`), and so can a variant's `name` and any `sku`. `product.seo.title` with no `?.` throws on a product that has no SEO copy.
+
 ## Indexability & Environment
 
 `indexable` overrides detection. It is not a flag that defaults to `false`:
@@ -204,13 +206,24 @@ Sharding is automatic at `SITEMAP_URL_LIMIT` (50,000). Past that, `/sitemap.xml`
 
 Product pagination uses a fixed page size internally. Do not try to shrink it to fit a remaining budget — the API derives its offset from `page * limit`, so a variable page size re-reads records already seen and skips others.
 
-For Next's `app/sitemap.ts` convention:
+For Next's `app/sitemap.ts` convention, both helpers are async functions that take the instance, so wrap them in the functions Next calls:
 
 ```typescript
+// app/sitemap.ts
 import { createSitemap, createSitemapIds } from "@commercengine/seo/nextjs";
-export const generateSitemaps = createSitemapIds(seo);
-export default createSitemap(seo);
+import { seo } from "@/lib/seo";
+
+export function generateSitemaps() {
+  return createSitemapIds(seo);
+}
+
+// Next.js 16 passes `id` as a promise of a string; `createSitemap` accepts the string form.
+export default async function sitemap({ id }: { id: Promise<string> }) {
+  return createSitemap(seo, { id: await id });
+}
 ```
+
+`createSitemap` without an `id` rejects a catalog that does not fit in one sitemap, rather than truncating it.
 
 ## Markdown Mirrors
 
@@ -220,7 +233,7 @@ Three behaviours worth knowing:
 
 - Category listings only link a `.md` mirror for products that actually have one. A product omitted by `routes.product` is listed without a dead link.
 - Markdown escaping covers link and HTML syntax, so a product name containing `[`, `]`, `<`, or `|` cannot break the table or inject markup.
-- A record whose `pricing` is `null` gets no `## Pricing` section, and `-` in a table's price column.
+- A record whose `pricing` is `null` gets no `## Pricing` section, and `-` in a table's price column. A `null` SKU or variant name is `-` in a table, and a product with no SKU has no `SKU` line. `Available` is `Yes` / `No` from `stock_available`.
 
 ## Bundle Boundary Check
 

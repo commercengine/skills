@@ -19,6 +19,8 @@ const provider = data?.payment_methods?.find(
 // Each group contains options with: payment_method, description, supported_reference_ids
 ```
 
+Each entry of `payment_methods` is a `PaymentMethod`: `type: "auto"` (a gateway, with its options in `details`) or `type: "manual"` (empty `details`; show its `payment_instructions`, which can be `null`). Since 0.17 the type is `PaymentMethod`; `JuspayPaymentMethod` is no longer exported.
+
 Recommended display order: UPI, CARD, NB (net banking), WALLET.
 
 For NB and WALLET types, deduplicate options by `juspay_bank_code` — the same bank may appear multiple times with different descriptions.
@@ -192,6 +194,7 @@ The `payment_method` parameter for `createOrder` and `retryOrderPayment` varies 
   return_url: `${window.location.origin}/order/confirm`,
   payment_method_type: "UPI",
   payment_method: "UPI_PAY",
+  sdk_params: true, // must be true for UPI intent (it defaults to true)
 }
 // Open payment_info.payment.sdk_params.pg_intent_url to launch the UPI app
 ```
@@ -238,6 +241,13 @@ async function pollPaymentStatus(orderNumber: string) {
       case "partially_paid":
         await delay(POLL_INTERVAL);
         continue;
+      case "debit_scheduled":
+      case "collection_due":
+        // On the customer's credit line: placed, nothing to pay now
+        return showOrderConfirmation(orderNumber);
+      case "refund_initiated":
+      case "refunded":
+        return showOrderStatus(orderNumber); // a refunded gateway order
     }
   }
 
@@ -351,7 +361,7 @@ All payment-related SDK methods used in custom checkout:
 |--------|--------|---------|
 | `listPaymentMethods({ payment_provider_slug })` | `sdk.payments` | Available payment methods |
 | `getCardInfo({ cardbin })` | `sdk.payments` | Card BIN lookup |
-| `verifyVpa({ vpa })` | `sdk.payments` | UPI VPA validation |
+| `verifyVpa({ vpa })` | `sdk.payments` | UPI VPA validation (the `{ vpa }` argument is required since 0.17) |
 | `listCustomerCards({ customer_id })` | `sdk.customer` | Saved cards |
 | `listSavedPaymentMethods({ customer_id })` | `sdk.customer` | Saved UPI/wallets |
 | `createOrder({ cart_id, payment_method? })` | `sdk.order` | Create order + initiate payment |

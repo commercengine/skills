@@ -28,8 +28,10 @@ sitemap?: boolean | CommerceSitemapRouteOptions;  // default false
 That default is deliberate, not an oversight: an existing storefront may already own `/robots.txt`
 or `/sitemap.xml`, and a handler that claimed them on sight would silently shadow the app's own
 routes. Markdown mirrors, `Accept: text/markdown` negotiation, `/llms.txt`, and `/sitemap.md` are
-always served — nothing else plausibly owns those paths. Pass `{ robots: true, sitemap: true }`
-unless you are deliberately serving those two from your own routes.
+on by default — nothing else plausibly owns those paths. Pass `{ robots: true, sitemap: true }`
+unless you are deliberately serving those two from your own routes. To hand one of the default
+surfaces back to your app, switch it off with `surfaces` (`productMarkdown`, `categoryMarkdown`,
+`searchMarkdown`, `llmsTxt`, `sitemapMarkdown`).
 
 ### Next.js
 
@@ -46,6 +48,12 @@ Do **not** try to build these as route files. Two traps:
 
 - `app/sitemap/[id].xml/` is not a dynamic segment — Next hands the route `params: {}` and it does not typecheck.
 - Matchers are exact: `/search` does not match `/search.md`.
+
+**The Next.js proxy does not negotiate by default.** `createNextjsSeoProxy` sets `negotiateHtml: false`,
+so a PDP URL requested with `Accept: text/markdown` gets HTML. Two representations at one URL are
+only cache-safe with `Vary: Accept`, and Next replaces `Vary` with its own list downstream. The
+`.md` mirrors, `llms.txt` and the `alternate` link are unaffected. Pass `{ negotiateHtml: true }`
+only behind a cache you control that keys on `Accept`.
 
 ### Astro
 
@@ -99,7 +107,7 @@ TanStack route files cannot express these paths anyway: route params must be val
 
 ### What the handler serves
 
-Always, with no options at all:
+With no options at all (each can be withdrawn through `surfaces`):
 
 ```
 /llms.txt
@@ -107,7 +115,7 @@ Always, with no options at all:
 {productBase}/{slug}.md
 {categoryBase}/{slug}.md
 {searchPath}.md?q=...
-{productBase}/{slug}   with Accept: text/markdown   → the mirror, Vary: Accept
+{productBase}/{slug}   with Accept: text/markdown   → the mirror, Vary: Accept   (not on Next.js, see above)
 ```
 
 Defaults: `productBase = "/products"`, `categoryBase = "/category"`, `searchPath = "/search"`. The
