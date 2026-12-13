@@ -1,6 +1,6 @@
 ---
 name: ce-analytics
-description: Segment / RudderStack e-commerce analytics for Commerce Engine storefronts using @commercengine/analytics. Maps products, carts, orders and users to Segment spec events, deduplicates browser events against Commerce Engine's server-side copies using the `events` that storefront SDK 0.16 mutations return, identifies users after login, and collects ad-platform click identifiers (Meta, Google, TikTok and more).
+description: Storefront analytics for Commerce Engine with @commercengine/analytics 0.4.1. Use when adding Segment or RudderStack tracking, ad pixels, page views, product and cart events, purchase or conversion tracking, Meta/GA4 deduplication, identify after login, Hosted Checkout analytics, consent, or Commerce Engine's own sessions and attribution. Covers the browser runtime (createTracker with the rudderstack and segment destinations), the Segment e-commerce mappers, deduplicating browser and server events using the IDs that storefront SDK mutations return, and testing the setup.
 license: MIT
 metadata:
   author: commercengine
@@ -11,161 +11,214 @@ metadata:
 
 # Commerce Engine Analytics
 
-`@commercengine/analytics` turns Commerce Engine objects into [Segment / RudderStack E-Commerce spec (V2)](https://segment.com/docs/connections/spec/ecommerce/v2/) events. Every mapper is a pure function: a `Product`, `Cart`, `CartItem`, `Order` or `User` goes in, and a Segment HTTP Tracking API envelope (`{ type: "track", event, properties, context }`) comes out. The package has no network calls, no storage and no runtime dependencies.
+A Commerce Engine storefront's analytics flows through a customer data platform (CDP), Segment or RudderStack:
+
+- **Commerce Engine records its own server events** for cart, checkout, coupon, wishlist, order, payment and account changes (the events it records are in `references/commerce-engine-analytics.md`), and forwards them to the store's CDP when an integration is connected.
+- **Your storefront sends what only the browser or app sees**: page views, product and list views, searches, cart views, checkout steps. Commerce Engine reads these from your CDP source to build sessions, attribution and its traffic and conversion metrics.
+- **An ad pixel or browser destination that also wants a server-backed event** (an add to cart, a purchase) gets a browser copy that carries the server copy's `event_id`, so Meta and GA4 can count one conversion, not two, as long as each destination deduplicates on that field (`references/sending.md#which-field-each-destination-deduplicates-on`).
+
+`@commercengine/analytics` does all three without hand-built schemas:
+
+| Import | Layer | Use it for |
+|---|---|---|
+| `@commercengine/analytics/browser` | Runtime: `createTracker`, `memory` | **The default for a web storefront.** Loads the CDP, keeps its identity on the Commerce Engine session, reports page views, holds events until the CDP and its pixels are ready |
+| `@commercengine/analytics/rudderstack`, `/segment` | Destinations: `rudderstack()`, `segment()` | The CDP the tracker drives |
+| `@commercengine/analytics` | Mappers: `createAnalytics`, `toProductViewed`, … `findServerEvent` | Segment e-commerce spec events from Commerce Engine entities, on any platform, browser or server |
+| `@commercengine/analytics/testing` | `installBrowser`, `knownUser`, `anonymousUser` | Testing your wiring in Node, with `memory()` as the destination |
 
 ```bash
 npm install @commercengine/analytics
 ```
 
-This skill covers analytics **0.3.0**. Its declared peer is `@commercengine/storefront-sdk` >= 0.16.0, but install a later release. storefront-sdk 0.16.0, and `@commercengine/storefront` 0.2.0 which bundles it, were published without `events` at runtime: `events` is `undefined` on every result, so the gated examples below send nothing and iterating it throws.
-
-## Why It Exists: Two Copies of One Event
-
-Commerce Engine already sends its own **server-side copy** of each event a storefront mutation causes (`Product Added`, `Checkout Started`, `Order Created` and so on) to the analytics integrations configured for the store. The pixel, tag or browser SDK on your storefront sends a **second copy**. Ad platforms such as Meta count the two as one only when both carry the same `event_id` for the same event name.
-
-The package's main job is to build the browser copy **with the id the server gives its own copy**. Storefront SDK 0.16 returns that id on every mutation that has a server copy:
-
-```
-const { data, error, events } = await sdk.cart.addDeleteCartItem(...)
-         │     │      └─ the response's top-level `events`: one entry per event the call
-         │     │         produced, each with a server-issued `event_id` (a ULID).
-         │     │         [] on an error, or when the call changed nothing worth reporting.
-         │     └─ null on success
-         └─ the response's `content`, unchanged
-```
-
-| Channel | Sent by | Goes to | Skill |
-|---|---|---|---|
-| Browser copy | your storefront, built with this package | Segment / RudderStack browser SDK, ad pixels | this one |
-| Server copy | Commerce Engine, automatically | the store's analytics integrations | nothing to build |
-
-If `events` is `undefined` rather than an array, the installed storefront SDK predates it. Upgrade the SDK; don't substitute `[]`, which hides the cause.
-
-**When the copies match.** Deduplication needs the server copy that reaches your destination to carry the same `event_id` as the browser copy. Check one event in the destination (for example in Meta Events Manager's test events) before relying on it: the server copy's `properties.event_id` should be the ULID the response returned, or the order number for `Order Completed`. Until it is, the two copies are counted separately.
-| Webhooks | Commerce Engine, server to server | your backend endpoint | `webhooks/` |
-
-Webhooks are a different channel, meant for your backend (syncing, notifications). Don't replay them into a CDP as analytics events: Commerce Engine already sends the server copy, so a replayed webhook adds yet another copy of the same action. A webhook's own `event_id` (its `X-CE-Event-ID` header) is your backend's idempotency key. The id to put on a browser copy is always the one in the mutation response's `events`.
+This skill covers **0.4.1**. Its peer is `@commercengine/storefront-sdk` >= 0.17.0, which `@commercengine/storefront` 0.3.x installs. No entry has a runtime dependency or a framework import, and importing one does nothing: `createTracker` creates state, `tracker.start()` loads the CDP, and every tracker method is a no-op on the server.
 
 ## Impact Levels
 
-- **CRITICAL**: double-counted or phantom conversions
-- **HIGH**: wrong quantities or values, lost attribution, broken upgrades
-- **MEDIUM**: consent, SSR and typing
+- **CRITICAL**: double-counted or phantom conversions; browser events in different sessions from the orders they led to
+- **HIGH**: lost attribution, wrong quantities or values, a CDP identity that drifts from the session
+- **MEDIUM**: consent, SSR, typing and tests
 
 ## Quick Reference
 
 | Task | Call |
 |---|---|
-| Initialize once | `const a = createAnalytics({ productUrl, brand })` |
-| Send through a browser SDK | `analytics.track(...a.trackArgs(event))` |
-| Check for a server copy | `findServerEvent(events, "Coupon Applied")` |
-| Map with the server's id | `a.toCouponApplied(data.cart, { events })` |
-| Order Completed | `a.toOrderCompleted(order)`: its id is the order number |
-| Identify after login | `analytics.identify(...a.identifyArgs(a.toIdentify(data)))` |
-| Hosted Checkout events | forward `onAnalyticsEvent` with `a.ambientContext()` |
-| Override for one event | `a.withContext({ enrich: false })` |
-| Per-event `messageId` / `timestamp` | `a.withEventMetadata(event, { messageId, timestamp })` |
+| Create the tracker once | `createTracker({ destination: rudderstack({ writeKey, dataPlaneUrl }), mapping: { productUrl } })` |
+| Load the CDP once the session is known (and consent given) | `tracker.start(await sdk.session.ensureUserInfo())` |
+| Follow the session | `onTokensUpdated` → `tracker.setUser(await sdk.getUserInfo())`; `onTokensCleared: tracker.clearUser` |
+| Page view on every navigation | `tracker.page()` |
+| A browsing event | `tracker.track(tracker.map.toProductViewed(product))` |
+| An event with no mapper | `tracker.track("Size Guide Opened", { product_id })` |
+| A server-backed event | `if (findServerEvent(events, "Coupon Applied")) tracker.track(tracker.map.toCouponApplied(data.cart, { events }))` |
+| Purchase | `tracker.track(tracker.map.toOrderCompleted(order))` once payment has succeeded |
+| Hosted Checkout | `initCheckout({ …, onAnalyticsEvent: tracker.fromCheckout })` |
+| Without the tracker | `analytics.track(...ce.trackArgs(event))` with `ce = createAnalytics({ productUrl })` |
+| Server-side | `createAnalytics({ userId, anonymousId, cookies, search })`, then a server SDK or raw HTTP |
+| Consent not yet given | don't call `start()`; collect no click ids with `mapping: { enrich: false }` |
 
 ## Decision Tree
 
 ```
-Which event are you sending?
+Where does the event come from?
 │
-├─ Its SDK call returns an `events` entry (server-backed)
+├─ Web storefront (SPA or SSR framework) → the tracker (Setup below)
+│
+├─ Hosted Checkout → onAnalyticsEvent: tracker.fromCheckout
+│     Don't rebuild checkout's events in the parent page.
+│
+├─ Mobile app → the Segment / RudderStack mobile SDK, with the same identity rules
+│     (references/commerce-engine-analytics.md#mobile-apps)
+│
+└─ Server / SSR → createAnalytics({ userId | anonymousId, cookies, search }) and a server SDK
+      (references/sending.md)
+
+Which event is it?
+│
+├─ A read: page, Product Viewed / Clicked, Product List Viewed / Filtered,
+│  Products Searched, Cart Viewed, Checkout Step Viewed / Completed, Payment Info Entered
+│    └─ Commerce Engine doesn't record reads. Send them: map and track, no event_id.
+│
+├─ A mutation whose SDK result carries `events`:
 │    sdk.cart:  createCart · addDeleteCartItem · deleteCart · deleteUserCart
 │               updateCartAddress · applyCoupon · removeCoupon
 │               addToWishlist · removeFromWishlist
 │    sdk.order: createOrder · cancelOrder
-│    └─ check `error` → findServerEvent(events, name)? → map with { events } → send
+│    └─ Commerce Engine already records and forwards it. Send a browser copy only if a
+│       browser-side destination (an ad pixel) needs one:
+│       check `error` → findServerEvent(events, name)? → map with { events } → track.
 │       No entry → send nothing: nothing happened, and the server sent nothing.
 │
-├─ Order Completed (payment settled; no response carries an id)
-│    └─ a.toOrderCompleted(order) → event_id = order number, as on the server's copy
+├─ Order Completed (payment settled) → toOrderCompleted(order): event_id = order number
 │
-├─ No server id: Product Viewed / Clicked, product lists, search, Cart Viewed,
-│  Checkout Step Viewed / Completed, Order Updated, Payment Info Entered
-│    └─ map and send; no event_id
+├─ Order Refunded → never from the browser (server-only; there is no mapper)
 │
-├─ Order Refunded → don't send it from the browser (server-only; there is no mapper)
-│
-└─ Inside Hosted Checkout → your code gets no `events`; forward onAnalyticsEvent
-     with properties unchanged: checkout stamps the server's event_id itself
-     (references/destinations.md)
+└─ Your own event (Size Guide Opened, Gift Wrap Selected) → tracker.track(name, properties)
 ```
 
 ## Setup
 
+### 1. Create the tracker
+
 ```typescript
 // lib/analytics.ts: create once, import everywhere
-import { createAnalytics } from "@commercengine/analytics";
+import { createTracker } from "@commercengine/analytics/browser";
+import { rudderstack } from "@commercengine/analytics/rudderstack";
+// or: import { segment } from "@commercengine/analytics/segment";
 
-export const a = createAnalytics({
-  // Mapping hooks shape `properties.url` and `properties.brand`.
-  productUrl: ({ slug }) => (slug ? `/products/${slug}` : undefined),
-  brand: () => "Acme",
+export const tracker = createTracker({
+  destination: rudderstack({
+    writeKey: import.meta.env.VITE_RUDDERSTACK_WRITE_KEY,
+    dataPlaneUrl: import.meta.env.VITE_RUDDERSTACK_DATA_PLANE_URL,
+  }),
+  // destination: segment({ writeKey: import.meta.env.VITE_SEGMENT_WRITE_KEY }),
+
+  // The mapping context createAnalytics takes: tracker.map uses it.
+  mapping: {
+    productUrl: ({ slug }) => (slug ? `/products/${slug}` : undefined),
+    brand: () => "Acme",
+  },
 });
 ```
 
-Every field is optional:
+- `writeKey` and `dataPlaneUrl` take `string | undefined`, so environment variables go straight in. **Without them the destination is disabled**: nothing loads, every tracker call is dropped and nothing is held, so preview builds without CDP keys run clean.
+- `src` (a self-hosted or proxied SDK script) and `loadOptions` (passed to the CDP's `load`) are optional.
+- `tracker.map` is a `createAnalytics(mapping)` client: every mapper on it shares `productUrl`, `brand`, `enrich`.
 
-| Field | Purpose |
-|---|---|
-| `productUrl(ref)` / `brand(ref)` | build `url` / `brand` from `{ product_id, slug, sku }` |
-| `enrich` | `false` collects no destination identifiers; `{ tiktok: false }` turns one platform off |
-| `cookies` | a `Cookie` header string or a `(name) => value` getter, for server-side enrichment |
-| `context` | extra envelope `context`; explicit values beat collected ones |
-| `userId` / `anonymousId` | envelope identity, needed only for server SDK and raw HTTP sends |
-| `currency` | last-resort fallback; currency normally comes from the entity |
+### 2. Connect it to the session
 
-- **`storeId` is gone** in 0.3.0, because no event id needs it. A 0.2.x initializer that passes `storeId` is now a type error, so delete the field. The SDK's own `createStorefront({ storeId })` is unchanged.
-- **`timestamp` and `messageId` are rejected** as defaults, because one id reused across events would make a CDP drop them as duplicates. Attach them to a single envelope with `a.withEventMetadata(event, { messageId, timestamp })`.
-- **Bound vs standalone.** Bound mappers take `(entity, options)`. Standalone exports take `(entity, ctx, options)`, so pass `{}` as `ctx` when you have none: `toProductAdded(line, {}, { cart, events })`. `findServerEvent` and `userTraits` exist only as standalone exports.
-
-### Sending
+The CDP's identity must be Commerce Engine's: Commerce Engine stores your browser events under their `userId`, else their `anonymousId`, and its own server events use the Commerce Engine user id and anonymous id. Different ids put page views and orders in different sessions.
 
 ```typescript
-// Browser SDKs take (name, properties, options):
-analytics.track(...a.trackArgs(a.toCartViewed(cart)));        // Segment analytics.js
-rudderanalytics.track(...a.trackArgs(a.toCartViewed(cart)));  // RudderStack JS
+// lib/storefront.ts
+import { BrowserTokenStorage, createStorefront } from "@commercengine/storefront";
+import { tracker } from "./analytics";
+
+export const storefront = createStorefront({
+  storeId: import.meta.env.VITE_STORE_ID,
+  apiKey: import.meta.env.VITE_API_KEY,
+  session: {
+    tokenStorage: new BrowserTokenStorage("ce_"),
+    // Every token change (sign-in, sign-out, refresh): the CDP follows the session.
+    onTokensUpdated: () => {
+      void sdk.getUserInfo().then((user) => tracker.setUser(user));
+    },
+    // Tokens cleared with no new ones, such as a refused refresh.
+    onTokensCleared: tracker.clearUser,
+  },
+});
+
+export const publicSdk = storefront.public();
+export const sdk = storefront.session();
+
+// In the browser, once (after consent): establishes the session, then loads the CDP.
+// Retries once: the first call rejects if the API refuses to refresh a stored session.
+void sdk.session
+  .ensureUserInfo()
+  .catch(() => sdk.session.ensureUserInfo())
+  .then((user) => tracker.start(user))
+  .catch(() => {});
 ```
 
-`trackArgs` returns `[event, properties, { context } | undefined]`, and the third element carries the collected click identifiers. Identity and `messageId` are left out on purpose: the browser SDK owns identity, which is why the dedup id travels in `properties.event_id`. Never pass the envelope itself (`analytics.track(event)`), because the SDK would read it as the event name. For server SDKs and raw HTTP, see `references/destinations.md`.
+With the Next.js, TanStack Start, Astro or SvelteKit wrappers, `onTokensUpdated` and `onTokensCleared` go at the **top level** of the wrapper's config, and they run on the server too: read the user only in the browser (`if (typeof window === "undefined") return;`), and call `start` from client code. See `references/browser-runtime.md`.
+
+### 3. Report page views
+
+Call `tracker.page()` from whatever runs on every navigation. It reads `location` itself, reports one view per change of path, and ignores its argument, so a hook can pass its dependency:
+
+```tsx
+// Next.js App Router: render once in the root layout
+"use client";
+import { usePathname } from "next/navigation";
+import { useEffect } from "react";
+import { tracker } from "@/lib/analytics";
+
+export function PageViews() {
+  const pathname = usePathname();
+  useEffect(() => tracker.page(pathname), [pathname]);
+  return null;
+}
+```
+
+TanStack Router: `router.subscribe("onResolved", () => tracker.page())`. SvelteKit: `afterNavigate(() => tracker.page())`. Astro with view transitions: `document.addEventListener("astro:page-load", () => tracker.page())`.
+
+**Keep campaign parameters in the URL of the first page view.** Commerce Engine reads UTM parameters and ad click ids from the page view's URL to set the session's campaign. A redirect that drops the query string before the first `page()` loses the attribution.
 
 ## Key Patterns
 
-### Gate every server-backed event
+### Browsing events: map and track
+
+```typescript
+const { data, error } = await publicSdk.catalog.getProductDetail({ product_id: slug });
+if (error) throw new Error(error.message);
+tracker.track(tracker.map.toProductViewed(data.product, { variant: selectedVariantId }));
+```
+
+`tracker.track` takes a mapper's envelope **whole**. (A browser SDK's own `analytics.track` doesn't: see "Without the tracker".)
+
+### Server-backed events: gate on the response's `events`
 
 ```typescript
 import { findServerEvent } from "@commercengine/analytics";
-import { a } from "./lib/analytics";
 
 const { data, error, events } = await sdk.cart.applyCoupon({ id: cartId }, { coupon_code });
 if (error) return;
 
 if (findServerEvent(events, "Coupon Applied")) {
-  analytics.track(...a.trackArgs(a.toCouponApplied(data.cart, { events })));
+  tracker.track(tracker.map.toCouponApplied(data.cart, { events }));
   // properties.event_id === the server copy's event_id
 }
 ```
 
-`events` is also the record of what changed:
-
-- a `createCart` that reuses the shopper's active cart has no `Cart Created`;
-- a cancel that leaves the order's status unchanged has no `Order Cancelled`;
-- removing a coupon when none is applied has no `Coupon Removed`;
-- a quantity change that nets to zero has no `Product Added`.
-
-No entry means no server copy, so a browser copy would report a conversion that never happened.
+`events` is `[]` on an error and when the call changed nothing worth reporting: a `createCart` that reuses the active cart has no `Cart Created`, a cancel that leaves the status unchanged has no `Order Cancelled`, removing a coupon that isn't applied has no `Coupon Removed`, a quantity change that nets to zero has no `Product Added`. No entry means no server copy, so a browser copy would report a conversion that never happened. If `events` is `undefined`, the installed SDK predates it: upgrade to storefront-sdk 0.17 or later rather than substituting `[]`.
 
 ### Product Added / Removed after `addDeleteCartItem`
 
-`addDeleteCartItem` **sets** a line's quantity, so one call either adds or removes units. The entry's name says which, and its `quantity` is the difference. The mapper reports that difference, and computes `value` from it, instead of the line's total. A line set to 0 is gone from the returned cart, so keep the line from before the call:
+`addDeleteCartItem` **sets** a line's quantity. The entry's name says whether units were added or removed, and its `quantity` is the difference; the mapper reports that and computes `value` from it. A line set to 0 is gone from the returned cart, so keep the line from before the call:
 
 ```typescript
 import type { Cart, CartItem } from "@commercengine/storefront";
 
 async function setLineQuantity(cart: Cart, product_id: string, variant_id: string | null, quantity: number) {
-  const isLine = (i: CartItem) => i.product_id === product_id && i.variant_id === variant_id;
+  const isLine = (i: CartItem) => i.product_id === product_id && (i.variant_id ?? null) === variant_id;
   const before = cart.cart_items.find(isLine);
 
   const { data, error, events } = await sdk.cart.addDeleteCartItem(
@@ -175,115 +228,131 @@ async function setLineQuantity(cart: Cart, product_id: string, variant_id: strin
   if (error) return;
   const after = data.cart.cart_items.find(isLine);
 
-  if (findServerEvent(events, "Product Added")) {
-    const line = after ?? before;
-    if (line) analytics.track(...a.trackArgs(a.toProductAdded(line, { cart: data.cart, events })));
+  const added = after ?? before;
+  if (added && findServerEvent(events, "Product Added")) {
+    tracker.track(tracker.map.toProductAdded(added, { cart: data.cart, events }));
   }
-  if (findServerEvent(events, "Product Removed")) {
-    const line = before ?? after;
-    if (line) analytics.track(...a.trackArgs(a.toProductRemoved(line, { cart: data.cart, events })));
+  const removed = before ?? after;
+  if (removed && findServerEvent(events, "Product Removed")) {
+    tracker.track(tracker.map.toProductRemoved(removed, { cart: data.cart, events }));
   }
 }
 ```
 
-Always pass `{ cart: data.cart }`. A `CartItem` has no currency of its own, so the cart supplies `cart_id` and `currency`, and the mapper matches the entry on `cart_id`, `product_id` and `variant_id`.
-
-### `createCart({ items })` returns several entries
-
-It returns `Cart Created` only when it actually creates a cart, and one `Product Added` for **each line it writes**, including when it adds to the active cart it reused:
-
-```typescript
-const { data, error, events } = await sdk.cart.createCart({ items });
-if (error) return;
-
-if (findServerEvent(events, "Cart Created")) {
-  analytics.track(...a.trackArgs(a.toCartCreated(data.cart, { events })));
-}
-for (const entry of events) {
-  if (entry.event !== "Product Added") continue;
-  const line = data.cart.cart_items.find(
-    (i) => i.product_id === entry.product_id && (i.variant_id ?? null) === entry.variant_id,
-  );
-  if (line) analytics.track(...a.trackArgs(a.toProductAdded(line, { cart: data.cart, events })));
-}
-```
+Always pass `{ cart: data.cart }`: a `CartItem` has no currency, and the mapper matches the entry on `cart_id`, `product_id` and `variant_id`. `createCart({ items })` returns `Cart Created` only when it creates a cart, and one `Product Added` for **each line it writes**: loop over the entries (`references/mappers.md`).
 
 ### Order Completed: the order number is the id
 
-The server sends `Order Completed` from the payment callback, where no storefront response exists to carry an id. Instead, both copies carry the **order number, exactly as the API returns it** (an order completes only once). Send it on the page the shopper lands on after paying, once payment has succeeded:
+The server records `Order Completed` when the order leaves awaiting payment: paid in full, or accepted on the customer's credit line. No storefront response carries it, so both copies use **the order number exactly as the API returns it**. Send it from the payment-return flow that already shows the shopper the result, once the payment status says so:
 
 ```typescript
-const status = await sdk.order.getPaymentStatus(orderNumber); // takes a plain string
-if (status.error || status.data.status !== "success") return;
+// Paid in full, or accepted on the customer's credit line: what the server counts as the purchase.
+const PURCHASED = ["success", "debit_scheduled", "collection_due"];
+
+const status = await sdk.order.getPaymentStatus(orderNumber); // a plain string
+if (status.error || !PURCHASED.includes(status.data.status)) return; // pending: don't send yet
 
 const { data, error } = await sdk.order.getOrderDetails({ order_number: orderNumber });
 if (error) return;
-analytics.track(...a.trackArgs(a.toOrderCompleted(data.order)));
-// properties.event_id === data.order.order_number, e.g. "ORD-10023"
+tracker.track(tracker.map.toOrderCompleted(data.order)); // event_id === data.order.order_number
 ```
 
-`createOrder` is a different event. Map its result to `Order Created` with `a.toOrderCreated(data.order, { events })`: the order is placed but not necessarily paid.
+- `createOrder` is `Order Created` (`toOrderCreated(data.order, { events })`), not a purchase. `payment_required: false` means no gateway payment, not a completed purchase: store credit can leave a bank transfer to settle first. Run the same payment-status check for it.
+- A payment that is still `pending` is not a purchase. Don't start a polling loop just for analytics: reuse the return page's own bounded payment-status check, and send nothing if it ends pending.
+- `Order Refunded` is server-only: there is no browser mapper.
 
-> **Upgrading from 0.2.x: switch when the server copies do.** 0.2.x derives ids such as `{store}.order_completed.{order}`. 0.3.0 uses the response's `event_id`, and the order number for `Order Completed`. Each version matches only server copies built the same way. Look at a recent server copy in your destination: while its `properties.event_id` still has the derived form, stay on 0.2.x, because upgrading would stop deduplication that works today. Upgrade once server copies carry ULIDs and order numbers.
-
-### Two events outside the handshake
-
-- **`Order Refunded`** is reported server-side only. There is no browser mapper (the `OrderRefundedProperties` type describes the server's copy), so don't send one.
-- **`Payment Info Entered`** is browser-only, because payment details are submitted as part of order creation. There is no server copy and so no id: `a.toPaymentInfoEntered(cart, { paymentMethod: "upi" })`.
-
-When there is no matching entry, a mapper leaves `event_id` out. It never invents one: a placeholder would be shared by every event that hits the same gap, collapsing them into one conversion. Missing deduplication is better than false deduplication.
-
-## Identify After Login
+### Hosted Checkout
 
 ```typescript
-const { data, error } = await sdk.auth.verifyOtp({ otp, otp_token, otp_action: "login" });
-if (error) return;
-analytics.identify(...a.identifyArgs(a.toIdentify(data)));
+initCheckout({
+  storeId: "store_xxx",
+  apiKey: "ak_xxx",
+  authMode: "provided", // your Storefront SDK owns the session
+  // …token sync from cart-checkout/
+  onAnalyticsEvent: tracker.fromCheckout,
+});
 ```
 
-- `toIdentify` takes an auth result's content as it is (`verifyOtp` or `loginWithPassword`, both `{ user, access_token, refresh_token }`), a `User`, or the JWT `UserInfo` from `sdk.getUserInfo()`, which returns `null` when there is no token, so check it first. Tokens never become traits.
-- Identity follows `is_anonymous` only, not login state. A known user gets `userId`, plus `anonymousId` so earlier anonymous activity links to them. An anonymous user gets only `anonymousId`; their id is never used as `userId`.
-- `userTraits(data)` (standalone only) returns just the traits: Segment's standard traits plus `customer_id`, `customer_group_id`, `customer_group`, `country_code`, `email_verified` and `phone_verified`.
-- `email` is lowercased and trimmed. `phone` becomes digits including the country code (`919897622832`), and is **dropped** when no country code is known. Ad platforms hash these values to match users, and the server applies the same rule, so both sides hash a user identically.
+`fromCheckout` forwards checkout's track events with your page's ad-platform identifiers (the checkout iframe is cross-origin and can't read them), drops checkout's identify events because the tracker already follows your session, and fills `Order Completed`'s `event_id` from its `order_id` when the event has none. Forward checkout's `properties` unchanged: checkout stamps server-backed events with the server's `event_id` itself. Needs `@commercengine/checkout` 0.5.0 or later.
+
+### Identity
+
+The tracker handles it: the anonymous id is always Commerce Engine's; a user Commerce Engine knows (`isAnonymous: false`) gets their user id, signed in or not; traits go with it only while the token carries an email or phone; an unchanged identity (a token refresh) is ignored. Without the tracker, see `references/sending.md#identity-without-the-tracker`.
+
+Traits come from `userTraits(user)`: the email lowercased, the phone as digits with its country code (dropped when no country code is known: `UserInfo.countryCode` needs storefront-sdk 0.17.1), text trimmed, blank values left out. The server normalizes its copy of identify the same way, so ad platforms build the same match keys from both.
+
+### Consent
+
+`start()` is what loads the CDP: creating or importing the tracker loads nothing. Call `start()` only once the shopper allows tracking. Calls to `track()` and `fromCheckout` made before `start()` are held in memory (up to 1,000) and sent once the CDP loads, so if events from before consent mustn't reach it at all, don't make those calls until the shopper consents. Ad-platform identifiers (Meta `fbc`/`fbp`, Google `gclid`, TikTok `ttclid`, …) are read unconditionally, including click ids from the URL, so until the shopper consents to them, create the tracker with `mapping: { enrich: false }` (or per platform, `{ enrich: { tiktok: false } }`). That stops the package adding them to event context; a page view's `url` and `search` still carry the address as shown, click ids included. Commerce Engine records its own server events regardless: apply consent rules for those in your CDP.
+
+### Test your wiring
+
+```typescript
+import { createTracker, memory } from "@commercengine/analytics/browser";
+import { installBrowser, knownUser } from "@commercengine/analytics/testing";
+
+const browser = installBrowser({ href: "https://shop.example.com/products/linen-shirt", title: "Linen Shirt" });
+const destination = memory();
+const tracker = createTracker({ destination, mapping: { productUrl: ({ slug }) => `/products/${slug}` } });
+
+tracker.start(knownUser({ email: "ann@example.com" }));
+tracker.track("Product Reviews Viewed", { product_id: "prod_123" });
+destination.makeReady(); // the CDP and its pixels are up: held events go
+// destination.calls → load, setIdentity, page, ready, track
+browser.uninstall();
+```
+
+Runs under `node --test` or Vitest's node environment, with no DOM library. More in `references/browser-runtime.md#testing`.
 
 ## Common Pitfalls
 
 | Level | Issue | Solution |
 |---|---|---|
-| CRITICAL | Mapping a mutation without its `events` | The event is built with no `event_id`, so ad platforms count the browser and server copies twice. Destructure `events` from the same call and pass `{ events }`. |
-| CRITICAL | Sending a server-backed event without checking for its entry | Gate on `findServerEvent(events, name)`. A reused cart, a cancel that changes nothing, removing a coupon that isn't applied or a quantity change that nets to zero has no entry, and sending anyway reports a conversion that never happened. |
-| CRITICAL | Relying on `messageId` for deduplication | `trackArgs` drops `messageId`, and the browser and server copies never share one. The id travels in `properties.event_id`. Make sure each destination reads it: Segment's Facebook Conversions API destination defaults to `messageId` (`references/destinations.md`). |
-| CRITICAL | Deriving or minting ids yourself (`{store}.product_added.…`, a UUID, the cart id) | There are only two valid sources: the entry's `event_id`, and the order number for `Order Completed`. Leave `eventId` unset unless you obtained the server's id some other way. |
-| HIGH | 0.2.x initializer: `createAnalytics({ storeId })` | Remove `storeId` (a type error in 0.3.0). Upgrade analytics and the storefront SDK together, because a 0.2.x page's `Order Completed` no longer matches the server's id. |
-| HIGH | `Product Removed` mapped from the returned cart | A line set to 0 isn't in `data.cart` any more. Map the line as it was before the call. |
-| HIGH | Line's total quantity reported as the units added | Pass `events`: the entry's `quantity` is the difference, and `value` follows it. Without an entry the mapper falls back to the line's total. |
-| HIGH | `Order Completed` sent after `createOrder` | `createOrder` maps to `Order Created`. `Order Completed` follows a successful payment. |
-| HIGH | `Order Refunded` sent from the browser | It is server-only, and there is no mapper. |
-| HIGH | `analytics.track(event)`, or keeping only two elements of `trackArgs` | Spread all three: `analytics.track(...a.trackArgs(event))`. The third element carries the click identifiers. |
-| HIGH | Standalone mapper called with the bound signature | `toProductAdded(line, { cart, events })` treats the options as `ctx`. Standalone is `(entity, ctx, options)`. Prefer the bound `a.toProductAdded(line, { cart, events })`. |
-| MEDIUM | Click ids collected before consent | Collection is unconditional. Under GDPR, CCPA or similar, use `enrich: false` until consent is granted (`a.withContext({ enrich: false })`). |
-| MEDIUM | `a.trackEvent("Cart Updated", a.cartProperties(cart))` fails to type-check | A custom name needs an open object: spread the bag (`{ ...a.cartProperties(cart) }`), or declare the event on `EcommerceEventProperties` (`references/mappers.md`). |
-| MEDIUM | No identifiers on events built during SSR | Server-side, collection reads nothing unless you pass `cookies` (a `Cookie` header or a `CookieAdapter`'s `get`). |
+| CRITICAL | CDP `anonymousId` / `userId` aren't Commerce Engine's | Page views land in other sessions than the carts and orders they led to. Use the tracker, or set `anonymousId` from `sdk.getUserInfo()` and `identify` with the Commerce Engine user id. |
+| CRITICAL | Mapping a mutation without its `events` | The browser copy has no `event_id`, so ad platforms count it and the server copy twice. Destructure `events` from the same call and pass `{ events }`. |
+| CRITICAL | Sending a server-backed event without checking for its entry | Gate on `findServerEvent(events, name)`: no entry, no server copy, no conversion. |
+| CRITICAL | Deriving or minting ids (`{store}.product_added.…`, a UUID, the cart id) | The only valid ids are the entry's `event_id` and, for `Order Completed`, the order number. Leave `eventId` unset. |
+| CRITICAL | `Order Completed` sent after `createOrder`, or while payment is `pending` | `createOrder` is `Order Created`, and `payment_required: false` isn't a purchase on its own. Send `Order Completed` once the payment status is `success`, `debit_scheduled` or `collection_due`. |
+| CRITICAL | Rebuilding Hosted Checkout's events in the parent page | Forward `onAnalyticsEvent`; checkout already maps them. |
+| HIGH | Sending cart, checkout or order events "for Commerce Engine" | Commerce Engine records its own and counts its own copy. Send a browser copy only for a browser-side destination that needs it. |
+| HIGH | Reads not sent (`Product Viewed`, `Cart Viewed`, search, page views) | Commerce Engine doesn't record reads. Without them its traffic and conversion metrics are empty. |
+| HIGH | Campaign parameters dropped before the first page view | Keep UTM parameters and click ids in the first `page()` URL after landing. |
+| HIGH | Forwarding checkout's identify events while the Storefront SDK owns the session | Two identity paths compete. `fromCheckout` drops them; a hand-written forwarder should forward `track` only. |
+| HIGH | The page (a snippet or a tag manager tag) also loads the CDP and calls `identify` or `page` | The destination attaches to an SDK already on the page, but that loader's own calls bypass the tracker: an `identify` replaces the session's identity and its `page` calls add views. Let the destination load the CDP, or keep the page's loader to `load` only. |
+| HIGH | Connecting Commerce Engine's server-event integration to the same CDP source the storefront sends from | Commerce Engine receives its own server events back as storefront events. Use a separate source. |
+| HIGH | `Product Removed` mapped from the returned cart | A line set to 0 isn't in `data.cart`. Map the line as it was before the call. |
+| HIGH | `analytics.track(event)` on a browser SDK | Spread `trackArgs`: `analytics.track(...ce.trackArgs(event))`. Only `tracker.track` takes the envelope whole. |
+| HIGH | Standalone mapper called with the bound signature | Standalone is `(entity, ctx, options)`: `toProductAdded(line, {}, { cart, events })`. Prefer `tracker.map.*` or a `createAnalytics` client. |
+| MEDIUM | `start()` before consent, or click ids collected before consent | `start()` only after consent; `mapping: { enrich: false }` until ad identifiers are allowed. |
+| MEDIUM | Reading the user in a framework wrapper's `onTokensUpdated` on the server | Those callbacks run on the server too. Guard with `typeof window === "undefined"`; in Next.js `clientStorefront()` throws on the server. |
+| MEDIUM | RudderStack `identify(...identifyArgs(event))` fails to type-check | RudderStack's `identify` takes a string user id: `if (event.userId) analytics.identify(event.userId, event.traits)`. |
+| MEDIUM | Hosted Checkout properties refused by RudderStack's types | Checkout types them `Record<string, unknown>`: cast with `as ApiObject` from `@rudderstack/analytics-js` when forwarding by hand. |
+| MEDIUM | No identifiers on events built during SSR | Pass `cookies` (a `Cookie` header or a `CookieAdapter`'s `get`) and `search` (the request's query string) to `createAnalytics`. |
+| LOW | Throwing from instrumentation | Analytics must never break the storefront: wrap hand-written sends and their mapping in `try`/`catch`, and never `await` analytics before showing the shopper a result. |
 
 ## References
 
 | Reference | When to Use |
 |---|---|
+| `references/browser-runtime.md` | Tracker options and the six methods, framework wiring and page-view hooks, what the tracker guarantees, Segment and RudderStack specifics, writing a destination, testing |
 | `references/mappers.md` | Every mapper: its event, input, the SDK call it follows and its options; the `events` entry fields; property builders and custom events |
-| `references/destinations.md` | Browser, server and HTTP dispatch; Hosted Checkout forwarding; which field each destination deduplicates on; click identifiers, consent and SSR cookies |
+| `references/sending.md` | Without the tracker: browser SDK identity and `trackArgs`, server SDKs and raw HTTP, Hosted Checkout forwarding by hand, which field each destination deduplicates on, ad-platform identifiers, SSR |
+| `references/commerce-engine-analytics.md` | What Commerce Engine needs from your events: identity, page views and campaigns, sales channels, mobile apps, connecting the CDP in the admin, checking events arrive, troubleshooting |
 
 ## See Also
 
 - `cart-checkout/`: the cart mutations whose results carry `events`, and Hosted Checkout setup
 - `orders/`: `createOrder`, `getPaymentStatus` and `cancelOrder`
-- `auth/`: `verifyOtp` and `loginWithPassword`, whose results feed `toIdentify`
-- `setup/`: SDK install, `createStorefront`, and public vs session clients
-- `webhooks/`: server-to-server events sent to your backend, a separate channel from CDP analytics events
+- `auth/`: sign-in flows and `getUserInfo()`, whose results feed identity
+- `setup/` and `ssr-patterns/`: `createStorefront`, the framework wrappers and their token callbacks
+- `webhooks/`: server-to-server events for your backend, a separate channel. Don't replay webhooks into a CDP: Commerce Engine already sends its server copy.
 
 ## Documentation
 
+- **Storefront tracking**: https://www.commercengine.io/docs/analytics/storefront-tracking
+- **Browser runtime**: https://www.commercengine.io/docs/analytics/browser-runtime
+- **Mapper reference**: https://www.commercengine.io/docs/hosted-checkout/analytics
+- **Sessions and attribution**: https://www.commercengine.io/docs/analytics/attribution
 - **Package**: https://www.npmjs.com/package/@commercengine/analytics
 - **Segment E-Commerce spec (V2)**: https://segment.com/docs/connections/spec/ecommerce/v2/
 - **Response `events` entry**: https://llm-docs.commercengine.io/storefront/schemas/StorefrontResponseEvent
-- **LLM Reference (cart items)**: https://llm-docs.commercengine.io/storefront/operations/update-cart
-- **LLM Reference (create cart)**: https://llm-docs.commercengine.io/storefront/operations/create-cart

@@ -27,7 +27,7 @@ skill({ name: 'ce' })
 
 Analyze $ARGUMENTS to determine:
 - **Task type**: setup, auth, catalog, cart/checkout, orders, analytics, webhooks, SSR/meta-framework patterns, custom SSR bindings, SEO, AI agent tools
-- **Platform**: Next.js, TanStack Start, React, Vue, Svelte, Solid, Node.js, Vanilla JS
+- **Platform**: Next.js, TanStack Start, Astro, SvelteKit, Nuxt, React, Vue, Svelte, Solid, Node.js, Vanilla JS
 
 Use decision trees in SKILL.md to select correct skill.
 
@@ -44,8 +44,8 @@ Based on task type, load the appropriate skill:
 | Orders / returns | `orders/` | SKILL.md |
 | Analytics / tracking | `analytics/` | SKILL.md + relevant reference |
 | Webhooks | `webhooks/` | SKILL.md |
-| Next.js / TanStack Start | `ssr-patterns/` | SKILL.md + relevant reference |
-| Custom SSR bindings | `ssr/` | SKILL.md |
+| Next.js / TanStack Start / Astro / SvelteKit | `ssr-patterns/` | SKILL.md + relevant reference |
+| Custom SSR bindings (Nuxt, others) | `ssr/` | SKILL.md |
 | SEO / sitemaps / JSON-LD | `seo/` | SKILL.md + relevant reference |
 | WebMCP / agent tools | `ai/` | SKILL.md + relevant reference |
 

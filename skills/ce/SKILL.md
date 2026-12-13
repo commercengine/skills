@@ -1,6 +1,6 @@
 ---
 name: ce
-description: Commerce Engine router. Use when the user asks about building a storefront, setting up the SDK, auth, products, cart, checkout, orders, analytics tracking, webhooks, SSR, SEO, AI agent tools, Next.js, or TanStack Start e-commerce patterns.
+description: Commerce Engine router. Use when the user asks about building a storefront, setting up the SDK, auth, products, cart, checkout, orders, analytics tracking (Segment, RudderStack, ad pixels, page views), webhooks, SSR, SEO, AI agent tools, or Next.js, TanStack Start, Astro or SvelteKit e-commerce patterns.
 ---
 
 > **LLM Docs Header**: All requests to `https://llm-docs.commercengine.io` **must** include the `Accept: text/markdown` header (or append `.md` to the URL path). Without it, responses return HTML instead of parseable markdown.
@@ -16,10 +16,12 @@ All frameworks install `@commercengine/storefront` — a unified package with su
 - **SPA** (`@commercengine/storefront`): `createStorefront(...)` → `storefront.public()` / `storefront.session()`
 - **Next.js** (`@commercengine/storefront/nextjs`): `createNextjsStorefront(...)` → `storefront.publicStorefront()` / `storefront.clientStorefront()` / `await storefront.serverStorefront()`
 - **TanStack Start** (`@commercengine/storefront/tanstack-start`): `createTanStackStartStorefront(...)` → `storefront.publicStorefront()` / `storefront.clientStorefront()` + server entry for `serverStorefront()`
+- **Astro** (`@commercengine/storefront/astro`): `createAstroStorefront(...)` → `storefront.publicStorefront()` / `storefront.clientStorefront()` + server entry for `serverStorefront(Astro.cookies)`
+- **SvelteKit** (`@commercengine/storefront/sveltekit`): `createSvelteKitStorefront(...)` → `storefront.publicStorefront()` / `storefront.clientStorefront()` + server entry for `serverStorefront(cookies)`
 
 Core principle: **public reads** use the public accessor (API-key-backed, build-safe). **Live session flows** (auth, cart, orders) use the session/client/server accessor.
 
-Every SDK call returns `{ data, error }`, where `data` is the API response's `content`. Cart, order and wishlist mutations also return `events`: the analytics events the request produced, each with a server-issued `event_id`. Forward them with `@commercengine/analytics` (`ce-analytics`) so browser and server copies of an event can deduplicate.
+Every SDK call returns `{ data, error }`, where `data` is the API response's `content`. Cart, order and wishlist mutations also return `events`: the analytics events the request produced, each with a server-issued `event_id`. When the storefront also sends a browser copy of one, map it with `@commercengine/analytics` (`ce-analytics`) and `{ events }`, so the copy carries the server's `event_id` and the two deduplicate.
 
 ## By Task
 
@@ -47,8 +49,9 @@ Every SDK call returns `{ data, error }`, where `data` is the API response's `co
 - Cancellation and returns
 
 **Analytics & tracking** -> `ce-analytics`
-- Segment-spec ecommerce events from SDK results with `@commercengine/analytics`
-- Deduplicating browser events against Commerce Engine's server-side copies via `events`
+- The browser tracker (`createTracker` from `@commercengine/analytics/browser`) driving RudderStack or Segment: identity from the session, page views, consent
+- Segment-spec ecommerce events from SDK results, and Hosted Checkout's `onAnalyticsEvent`
+- Deduplicating browser events against Commerce Engine's server events via `events`
 
 **Webhooks** -> `ce-webhooks`
 - Webhook envelope and `X-CE-*` headers, signature verification, idempotent async processing
@@ -110,7 +113,7 @@ User Request
     ├─ "Products" / "Categories" / "Search"          → ce-catalog
     ├─ "Cart" / "Checkout" / "Payments"              → ce-cart-checkout
     ├─ "Orders" / "Returns" / "Shipments"            → ce-orders
-    ├─ "Analytics" / "Tracking" / "Segment" / "Pixel" → ce-analytics
+    ├─ "Analytics" / "Tracking" / "Segment" / "RudderStack" / "Pixel" → ce-analytics
     ├─ "Webhooks" / "Server events" / "Sync"         → ce-webhooks
     ├─ "Next.js" / "Server Actions"                  → ce-ssr-patterns (references/nextjs.md)
     ├─ "TanStack Start" / "Server functions"         → ce-ssr-patterns (references/tanstack-start.md)
