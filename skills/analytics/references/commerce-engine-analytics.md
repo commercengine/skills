@@ -1,6 +1,6 @@
 # What Commerce Engine Analytics Needs From Your Events
 
-Commerce Engine builds its sessions, attribution and metrics (sessions, page views, visitors, conversion rate, attributed revenue) from two sources: the server events it records on its own, and the events your storefront sends through its Segment or RudderStack source. The Storefront API has no endpoint for client-side events (`POST /analytics/track` was removed in storefront-sdk 0.16.0): browser and app events reach Commerce Engine only through your CDP.
+Commerce Engine builds its sessions, attribution and metrics (sessions, page views, visitors, conversion rate, attributed revenue) from two sources: the server events it records on its own, and the events your storefront sends through its Segment or RudderStack source. The Storefront API has no endpoint for client-side events (`POST /analytics/track` was removed in storefront-sdk 0.16.0): browser and app events reach Commerce Engine only through your CDP, and only while the store's integration with that CDP is active.
 
 ## What Commerce Engine Records on Its Own
 
@@ -65,14 +65,14 @@ Send events with the Segment or RudderStack mobile SDK, with the same identity r
 
 ## Connecting Commerce Engine to Your CDP
 
-To have Commerce Engine forward its own server events to your destinations (orders, payments, cart changes and account events, with the shopper's first-touch campaign and ad-platform identifiers attached):
+While the store's Segment or RudderStack integration is active, Commerce Engine accepts your storefront's events from that CDP, and forwards its own server events to the source you connect, so your destinations receive orders, payments, cart changes and account events with the shopper's first-touch campaign and ad-platform identifiers attached. To connect it:
 
 1. In the admin, open **Settings** → **Store** → **Analytics**.
 2. Select **Connect** on the Segment or RudderStack card and enter the credentials the form asks for.
 3. Select **Test connection**, then **Save** when it succeeds.
-4. Make sure the integration's switch shows **Active**: events are forwarded only while it's active.
+4. Make sure the integration's switch shows **Active**. While it's inactive, Commerce Engine neither accepts storefront events from that CDP nor forwards events to it.
 
-**Connect a different source from the one your storefront sends from.** Forwarded events reach every destination on their source, so connecting the storefront's own source sends Commerce Engine's server events back to it as storefront events. Commerce Engine analytics doesn't need this integration: it records its server events either way.
+**Connect a different source from the one your storefront sends from.** Forwarded events reach every destination on their source, so connecting the storefront's own source sends Commerce Engine's server events back to it as storefront events. Commerce Engine records its server events with or without the integration, but your storefront's events need it: Commerce Engine refuses the events the CDP sends it unless the integration is active.
 
 ## Consent
 
@@ -88,7 +88,7 @@ Open the storefront, then **Analytics** → **Live Events** in the admin: your p
 
 | Symptom | Check |
 |---|---|
-| No events in Live Events | The CDP SDK is loaded (with the tracker: `start()` was called and the destination has its keys) and sends to the source Commerce Engine receives storefront events from. |
+| No events in Live Events | The CDP SDK is loaded (with the tracker: `start()` was called and the destination has its keys) and sends to the source Commerce Engine receives storefront events from, and the store's integration with that CDP shows **Active** under **Settings** → **Store** → **Analytics**. |
 | Page views and orders in different sessions | The CDP's `anonymousId` is the Commerce Engine anonymous id and `userId` the Commerce Engine user id. |
 | Campaign missing from sessions | The first `page()` after landing has the campaign parameters in its URL. |
 | Events under the wrong sales channel | They carry the right `store_channel_id`, or the store has one default storefront channel. |

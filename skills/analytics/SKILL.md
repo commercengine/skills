@@ -14,7 +14,7 @@ metadata:
 A Commerce Engine storefront's analytics flows through a customer data platform (CDP), Segment or RudderStack:
 
 - **Commerce Engine records its own server events** for cart, checkout, coupon, wishlist, order, payment and account changes (the events it records are in `references/commerce-engine-analytics.md`), and forwards them to the store's CDP when an integration is connected.
-- **Your storefront sends what only the browser or app sees**: page views, product and list views, searches, cart views, checkout steps. Commerce Engine reads these from your CDP source to build sessions, attribution and its traffic and conversion metrics.
+- **Your storefront sends what only the browser or app sees**: page views, product and list views, searches, cart views, checkout steps. Commerce Engine reads these from your CDP source to build sessions, attribution and its traffic and conversion metrics, and accepts them only while the store's integration with that CDP is active.
 - **An ad pixel or browser destination that also wants a server-backed event** (an add to cart, a purchase) gets a browser copy that carries the server copy's `event_id`, so Meta and GA4 can count one conversion, not two, as long as each destination deduplicates on that field (`references/sending.md#which-field-each-destination-deduplicates-on`).
 
 `@commercengine/analytics` does all three without hand-built schemas:
