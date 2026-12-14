@@ -5,14 +5,14 @@ license: MIT
 allowed-tools: Bash
 metadata:
   author: commercengine
-  version: "1.0.0"
+  version: "1.1.0"
 ---
 
 > **LLM Docs Header**: All requests to `https://llm-docs.commercengine.io` **must** include the `Accept: text/markdown` header (or append `.md` to the URL path). Without it, responses return HTML instead of parseable markdown.
 
 # Products & Catalog
 
-> **Prerequisite**: SDK initialized and anonymous auth completed. See `setup/`.
+> **Prerequisite**: SDK initialized. See `setup/`. Catalog reads work on the public client (`public()` / `publicStorefront()`) with no anonymous auth; `createProductReview` needs the session client.
 
 ## Quick Reference
 
@@ -26,10 +26,10 @@ metadata:
 | List categories | `sdk.catalog.listCategories()` |
 | Search products | `sdk.catalog.searchProducts({ query: searchTerm, filter?, sort?, facets? })` |
 | Get reviews | `sdk.catalog.listProductReviews({ product_id })` |
-| Submit review | `sdk.catalog.createProductReview({ product_id }, { ... })` |
-| Similar products | `sdk.catalog.listSimilarProducts({ product_id })` |
-| Upsell products | `sdk.catalog.listUpSellProducts({ product_id })` |
-| Cross-sell products | `sdk.catalog.listCrossSellProducts({ product_id })` |
+| Submit review | `sdk.catalog.createProductReview({ product_id }, { order_number, rating, review_text })` → `data.review` |
+| Similar products | `sdk.catalog.listSimilarProducts({ product_id: [productId] })` |
+| Upsell products | `sdk.catalog.listUpSellProducts({ product_id: [productId] })` |
+| Cross-sell products | `sdk.catalog.listCrossSellProducts({ product_id: [productId] })` |
 
 ## Product Hierarchy
 
@@ -102,10 +102,11 @@ const { data, error } = await sdk.catalog.searchProducts({
 });
 
 // data.skus → Item[] (flat list — each variant is its own record)
-//   Each Item includes product_slug and variant_slug for building SEO-friendly URLs
+//   product_slug and variant_slug (optional) build SEO-friendly URLs; fall back to product_id
+//   item.pricing can be null (no pricing configured) — see "Pricing" below
 // data.facet_distribution → { [attribute]: { [value]: count } }
 // data.facet_stats → { [attribute]: { min, max } } (e.g. price range)
-// data.pagination → { page, limit, total, total_pages }
+// data.pagination → { total_records, total_pages, limit, previous_page, next_page }
 
 // filter also accepts arrays — conditions are AND'd:
 // filter: ["product_type = physical", "rating >= 4"]
@@ -125,6 +126,7 @@ const { data, error } = await sdk.catalog.listProducts({
 
 // data.products → Product[] (each product may contain a variants array)
 // Check product.has_variant to know if options exist
+// With has_variant, product.pricing is the default variant's; each variant has its own
 ```
 
 **For a flat grid without filters** (each variant = separate card):
@@ -132,7 +134,7 @@ const { data, error } = await sdk.catalog.listProducts({
 ```typescript
 const { data, error } = await sdk.catalog.listSkus();
 // Returns Item[] — same flat type as searchProducts
-// Each Item includes product_slug and variant_slug for building SEO-friendly URLs
+// product_slug and variant_slug are optional: fall back to product_id for URLs
 ```
 
 ### Product Detail Page (PDP)
@@ -154,6 +156,35 @@ if (product?.has_variant && (!product.variants || product.variants.length === 0)
 }
 ```
 
+### Pricing
+
+`pricing` is `ProductPricing | null` on `Product`, `ProductDetail`, `Variant`, `VariantDetail` and `Item`:
+
+- On a `Product` / `ProductDetail` with `has_variant: true`, product-level `pricing`, `sku`, `images`, `promotion` and `subscription` carry the **default variant's** values, so a listing card can show them as they are. On the PDP, show the selected variant's own `pricing` from `variants[]`.
+- `null` on any of them when no pricing is configured (for the applicable customer group).
+
+Never read `product.pricing.selling_price` unguarded. For a variant product, read the resolved variant's pricing:
+
+```typescript
+// Until the option selection resolves, show the default variant's price
+const pricing = product.has_variant
+  ? (resolvedVariant ?? product.variants.find((v) => v.is_default))?.pricing ?? null
+  : product.pricing;
+
+const price = pricing?.selling_price;  // undefined → render no price (never 0)
+const listPrice = pricing?.listing_price;
+const currency = pricing?.currency;
+
+// Ordering rules live on pricing too. min and step default to 1; `null` means no constraint
+const minQty = pricing?.min_order_quantity ?? 1;
+const step = pricing?.incremental_quantity ?? 1;
+const maxQty = pricing?.max_order_quantity ?? null;
+```
+
+A selection without pricing has no price to show: keep Add to Cart disabled for it (see `references/pdp-option-model.md`).
+
+Tax fields on `pricing`: `tax_type` (`"GST" | "VAT" | "ECO"`), `tax_rate`, `price_including_tax` and `selling_price_excluding_tax`. Flat `Item`s (`listSkus`, `searchProducts`) can also carry `tax_lines` (`GoodsTaxLine[]`: `quantity`, `rate`, `taxable_value` and `tax`, as decimal strings). What the shopper pays is computed on the cart (`cart-checkout/`), not from catalog prices.
+
 ### Adding a Product to Cart from PDP
 
 After resolving the variant on the PDP, use `product.id` and `variant.id` from the `getProductDetail` response:
@@ -161,21 +192,31 @@ After resolving the variant on the PDP, use `product.id` and `variant.id` from t
 ```typescript
 // product = data.product from getProductDetail()
 // resolvedVariant = the variant matched from product.variants via option selection
+// cart = the current cart (data.cart from getCart or the last cart mutation)
+// minQty, step = from the selection's pricing (see Pricing above)
 
-if (product.has_variant) {
-  // Variant product — must specify both product_id and variant_id
-  await sdk.cart.addDeleteCartItem(
-    { id: cartId },
-    { product_id: product.id, variant_id: resolvedVariant.id, quantity: 1 }
-  );
+// Variant product → the resolved variant's id. Simple product → variant_id: null
+const variantId = product.has_variant ? resolvedVariant.id : null;
+
+// `quantity` sets the line's total, so add one step to what the cart already holds
+const line = cart.cart_items.find(
+  (item) => item.product_id === product.id && item.variant_id === variantId
+);
+const quantity = Math.max(minQty, (line?.quantity ?? 0) + step);
+
+const { data, error, events } = await sdk.cart.addDeleteCartItem(
+  { id: cart.id },
+  { product_id: product.id, variant_id: variantId, quantity }
+);
+
+if (error) {
+  showError(error.message);
 } else {
-  // Simple product — variant_id is null
-  await sdk.cart.addDeleteCartItem(
-    { id: cartId },
-    { product_id: product.id, variant_id: null, quantity: 1 }
-  );
+  updateCartState(data.cart);
 }
 ```
+
+`events` carries the server's `Product Added` entry with its `event_id`. Tracking in the browser? Send a copy only when `findServerEvent(events, "Product Added")` finds it, and map it with `{ events }` so the two copies deduplicate. See `analytics/`.
 
 With Hosted Checkout, use `addToCart` instead:
 
@@ -200,7 +241,7 @@ Use option query params as source of truth for variant products: `?size=large&co
   - If URL has only `variant`, backfill option params from that variant.
   - If URL has partial options + valid `variant`, fill only missing options from that variant.
   - If `variant` is invalid, fall back to default (`is_default`, else first variant).
-- Disable Add to Cart until required options are selected and the resolved variant is purchasable (`stock_available` or `backorder`).
+- Disable Add to Cart until required options are selected and the resolved variant is purchasable (`stock_available`) and has `pricing`.
 - Disable option values that cannot lead to a purchasable variant under current partial selection.
 
 Use canonical SDK types directly:
@@ -209,6 +250,7 @@ Use canonical SDK types directly:
 import type {
   AssociatedOption,
   Product,
+  ProductPricing,
   Variant,
   VariantOption,
 } from "@commercengine/storefront";
@@ -217,7 +259,7 @@ import type {
 Do not derive these app-level types from OpenAPI schemas.
 
 Reference implementation:
-- `references/pdp-option-model.md` (URL state + variant matching + attribute/variantOption UI unification)
+- `references/pdp-option-model.md` (URL state + variant matching + attribute/variantOption UI unification + nullable pricing)
 
 ### Attribute vs VariantOption (PDP Consistency)
 
@@ -243,8 +285,8 @@ Treat `variant_options` as variant-driving attribute keys (usually `single-selec
 ### Inventory & Availability
 
 - **`stock_available`** — Boolean, **always present** on Product, Variant, and SKU schemas. Use it to disable "Add to Cart" or show "Out of Stock" when `false`.
-- **`backorder`** — Boolean, set per product in Admin. When `true`, the product accepts orders even when out of stock. If your business allows backorders, keep the button enabled when `stock_available` is `false` but `backorder` is `true`.
-- **Inventory count** — Catalog APIs (`listProducts`, `listSkus`, etc.) support including inventory data in the response. Use this to display numeric stock levels in the UI.
+- **`backorder`** — Not on the catalog types (`Product`, `Variant`, `Item`) since 0.17: reading it is a type error, so gate on `stock_available`. Cart and order lines carry `backorder: true` when the line is not in stock and will ship later.
+- **Inventory count** — `getProductDetail`, `listProductVariants`, `getVariantDetail` and `listSkus` take `inventory: true` in their query options (for example `listSkus({ inventory: true })`) and then return `inventory`: stock by lot or batch (`lot_batch`, `mfg_date`, `exp_date`, `manufacturer`, `stock_quantity`). `listProducts` does not take it.
 
 ### Customer Groups & Pricing
 
@@ -252,9 +294,39 @@ An advanced feature for B2B storefronts where the admin has configured customer 
 
 **Do not pass the header per-call.** Set it once via `defaultHeaders` in SDK config (see `setup/` § "Default Headers"). After the user logs in, update the SDK instance with their group ID — all subsequent SDK calls automatically include it.
 
+### Reviews
+
+```typescript
+// Read (public client is fine): data.reviews, data.review_tags, data.pagination
+const { data: list, error: listError } = await sdk.catalog.listProductReviews({
+  product_id: product.id,
+});
+
+// Write (session client, anonymous or signed in): the session user is the reviewer.
+// New reviews await approval
+const { data, error } = await sdk.catalog.createProductReview(
+  { product_id: product.id },
+  {
+    order_number: "ORD-10023",
+    rating: 5,
+    review_text: "Fits well and the colour matches the photos.",
+    // images / videos: File[] (or Blob[]), optional
+  }
+);
+
+if (error) {
+  showError(error.message);
+} else {
+  // Since 0.17 the created review is data.review
+  console.log(data.review.status); // "pending" | "approved" | "rejected" | "archived"
+}
+```
+
+`reviews_count` and `reviews_rating_sum` on products count approved reviews only. Average rating = `reviews_rating_sum / reviews_count` when `reviews_count` is non-zero.
+
 ### Wishlists
 
-Commerce Engine supports wishlists (add, remove, fetch) via SDK methods. These skills cover the main storefront flows — for wishlists and other secondary features, refer to the [LLM API reference](https://llm-docs.commercengine.io/) or [CE docs](https://www.commercengine.io/docs).
+Commerce Engine supports wishlists via `sdk.cart.getWishlist()`, `sdk.cart.addToWishlist({ product_id, variant_id })` and `sdk.cart.removeFromWishlist({ product_id, variant_id })` (the user ID resolves from the session). They return `data.products` as `WishlistItem[]` (since 0.17; it was typed `Item[]` before). It has the same nullable `pricing` and optional slug fields as `Item`, so the same guards apply. `addToWishlist` and `removeFromWishlist` also return `events` (`Product Added to Wishlist` / `Product Removed from Wishlist`) for browser analytics (see `analytics/`). These skills cover the main storefront flows — for wishlists and other secondary features, refer to the [LLM API reference](https://llm-docs.commercengine.io/) or [CE docs](https://www.commercengine.io/docs).
 
 ## Common Pitfalls
 
@@ -266,9 +338,15 @@ Commerce Engine supports wishlists (add, remove, fetch) via SDK methods. These s
 | HIGH | Resolving variants from a single option or `variant_options` only | Match against `variant.associated_options` across **all** option keys. |
 | HIGH | Deriving option/variant types from generated schemas in app code | Import SDK types directly from `@commercengine/storefront` (`AssociatedOption`, `VariantOption`, `Variant`, `Product`). |
 | MEDIUM | Treating `attributes` and `variant_options` as unrelated PDP UIs | Build a unified option-display model so shared keys (e.g. `metal`) can render consistently across variant and non-variant products. |
+| HIGH | Reading `product.pricing.selling_price` (or `item.pricing.x`) unguarded | `pricing` is `null` wherever no pricing is configured, and on a product with variants it is the default variant's, not the selected one's: use the resolved variant's pricing and `?.` |
+| HIGH | Reading `backorder` on `Product`, `Variant` or `Item` | Removed from the catalog types in 0.17 (a type error). Gate Add to Cart on `stock_available`; `backorder` is on cart and order lines |
 | HIGH | Ignoring `has_variant` flag | Always check `has_variant` before trying to access variant data |
 | HIGH | Adding product to cart instead of variant | When `has_variant: true`, must add the specific variant, not the product |
+| MEDIUM | Mapping a color attribute's `value` as an array | Since 0.17 `ColorAttribute.value` is one `{ name, hexcode }` object, not an array |
+| MEDIUM | Reading `data.pagination.page` / `.total` | `pagination` is `{ total_records, total_pages, limit, previous_page, next_page }` |
+| MEDIUM | Reading a review from `createProductReview`'s top level | Since 0.17 it returns the review as `data.review` |
 | MEDIUM | Not using `slug` for URLs | Use `slug` field for SEO-friendly URLs — `product_id` params across catalog endpoints accept both IDs and slugs |
+| MEDIUM | Assuming `Item.product_slug`, `variant_slug`, `images` or `attributes` are present | They are optional on `Item`: fall back to `product_id` for URLs and `?? []` for lists. Cart lines have no `slug`: use `product_slug` (nullable) |
 | MEDIUM | Missing pagination | All list endpoints return `pagination` — use `page` and `limit` params |
 | LOW | Re-fetching categories | Categories rarely change — cache them client-side |
 

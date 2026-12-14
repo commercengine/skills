@@ -109,6 +109,12 @@ Detect it by looking for a **runtime** signal, not by reading. If a diagnostic c
 
 `${site.url}/product/${slug}` ignores `productBase` and any `routes.product` function. Use `seo.productUrl()` / `seo.categoryUrl()`.
 
+### Custom product resolver publishes `/…/undefined`
+
+**Symptom:** links ending in `/undefined` in category or search Markdown, or in agent results.
+
+`ProductRouteInput.productSlug` is optional, because a listed `Item` may carry no `product_slug`. A resolver that interpolates it unchecked still typechecks: a template literal accepts `undefined`. Return `null` when the slug is absent, or route by `productId`. The default `productBase` path already returns no URL without one.
+
 ### `getProductDetail` result typed as `Product`
 
 **Symptom:** a type error only when passing the product to the package — *"missing the following properties: description, hsn_code, videos, shipping…"*
@@ -146,6 +152,24 @@ A product emits one `og:image` per gallery image, so the property name is not un
 ---
 
 ## MEDIUM
+
+### Code assumes every product has an `Offer`
+
+**Symptom:** `Cannot read properties of undefined (reading 'price')` on some products only.
+
+`pricing` is `null` for a product with no pricing configured: the package then emits no `Offer` (`ProductSchema.offers` is optional), no Markdown pricing section and no OG price tags. A product with variants is a `ProductGroup`, whose offers sit on each variant in `hasVariant[]`, not on the group. Check `offers` before reading it.
+
+### Expecting `BackOrder` or `preorder`
+
+**Symptom:** a product the store sells on backorder shows `OutOfStock` in its rich result and `outofstock` in Open Graph.
+
+That is the package working as intended. Availability comes from `stock_available` alone, and product and variant detail carry no backorder flag, so nothing on the page says the product still takes orders. Do not patch the schema from another field; the page would then claim something the catalog does not.
+
+### Custom code assumes SEO copy, names and SKUs are strings
+
+**Symptom:** `Cannot read properties of null (reading 'title')` in an `enrichProduct` hook, or `null` printed in a template.
+
+With storefront SDK 0.17, `product.seo`, a variant's `name` and any `sku` can be `null`. The package's own output already handles them (see `head-and-jsonld.md`); code of your own that reads them needs `?.` and a fallback too.
 
 ### Prebuild fails on CI with `ENOENT: .env.local`
 

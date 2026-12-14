@@ -38,7 +38,12 @@ import { storefront } from "@/lib/storefront";
 
 export function StorefrontBootstrap() {
   useEffect(() => {
-    storefront.bootstrap().catch(console.error);
+    // Rejects once if the API refuses to refresh a stored session (the SDK clears it);
+    // the retry starts a new anonymous session.
+    storefront
+      .bootstrap()
+      .catch(() => storefront.bootstrap())
+      .catch(console.error);
   }, []);
   return null;
 }
@@ -53,14 +58,17 @@ The root layout is a Server Component, but it can render Client Components as ch
 import { storefront } from "@/lib/storefront";
 import { StorefrontBootstrap } from "@/components/storefront-bootstrap";
 
-const { data: storeConfig } = await storefront.publicStorefront().store.getStoreConfig();
+export default async function RootLayout({ children }: { children: React.ReactNode }) {
+  const { data: storeConfig, error } = await storefront.publicStorefront().store.getStoreConfig();
+  // Check error first: an unchecked failure renders a blank header with no trace
+  if (error) console.error("Failed to load store config:", error.message);
+  const brandName = storeConfig?.store_config?.brand?.name ?? "Store";
 
-export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
     <html lang="en">
       <body>
         <StorefrontBootstrap />
-        <header>{storeConfig?.store_config?.brand.name}</header>
+        <header>{brandName}</header>
         {children}
       </body>
     </html>
@@ -119,14 +127,18 @@ export default async function ProductsPage() {
 
 ```typescript
 // app/account/page.tsx
+import { redirect } from "next/navigation";
 import { storefront } from "@/lib/storefront";
 
 export default async function AccountPage() {
   const sdk = await storefront.serverStorefront();
-  const { data, error } = await sdk.customer.getCustomer();
+  const userId = await sdk.getUserId();
+  if (!userId || !(await sdk.isLoggedIn())) redirect("/login");
+
+  const { data, error } = await sdk.auth.getUserDetails({ id: userId });
 
   if (error) return <p>Error: {error.message}</p>;
-  return <div>Welcome, {data?.customer?.first_name}</div>;
+  return <div>Welcome, {data?.user?.first_name}</div>;
 }
 ```
 
@@ -157,13 +169,16 @@ export async function addToCartAction(
   variantId: string | null,
 ) {
   const sdk = await storefront.serverStorefront();
-  const { data, error } = await sdk.cart.addDeleteCartItem(
+  const { data, error, events } = await sdk.cart.addDeleteCartItem(
     { id: cartId },
     { product_id: productId, variant_id: variantId, quantity: 1 }
   );
-  return { data: data?.cart, error: error?.message };
+  // `events` carries the server-issued ids of the analytics events this call produced.
+  return { data: data?.cart, events, error: error?.message };
 }
 ```
+
+Cart, order and wishlist mutations return `events` beside `data` and `error`. If the page tracks analytics, return them from the action so the client can pass them to `@commercengine/analytics` and its copy of each event deduplicates against the server's. See `analytics/`.
 
 ### Static Site Generation (SSG)
 
@@ -188,7 +203,7 @@ export default async function ProductPage({
   const { slug } = await params;
   const sdk = storefront.publicStorefront();
   const { data, error } = await sdk.catalog.getProductDetail({
-    product_id_or_slug: slug,
+    product_id: slug, // accepts the product ID or slug
   });
 
   if (error || !data) return <p>Product not found</p>;
@@ -238,7 +253,7 @@ export async function generateMetadata({
   const { slug } = await params;
   const sdk = storefront.publicStorefront();
   const { data } = await sdk.catalog.getProductDetail({
-    product_id_or_slug: slug,
+    product_id: slug,
   });
 
   const product = data?.product;
@@ -251,19 +266,27 @@ export async function generateMetadata({
 }
 ```
 
+For canonical URLs, Open Graph and JSON-LD, use `createProductMetadata` from `@commercengine/seo/nextjs` instead. See `seo/`.
+
 ## Hosted Checkout + Next.js
 
-**Step 1: Add `onTokensUpdated` to storefront config**
+**Step 1: Add `onTokensUpdated` and `onTokensCleared` to storefront config**
+
+The same config builds the server session SDK, so both callbacks return early outside the browser. Hosted Checkout defaults to production, so derive its environment from the same setting as the SDK's: staging tokens don't work in the production checkout.
 
 ```typescript
 // lib/storefront.ts
 import { Environment } from "@commercengine/storefront";
 import { createNextjsStorefront } from "@commercengine/storefront/nextjs";
 
+// One setting for the SDK and Hosted Checkout (NEXT_PUBLIC_CE_ENV=production for the live store)
+const production = process.env.NEXT_PUBLIC_CE_ENV === "production";
+export const checkoutEnvironment = production ? "production" : "staging";
+
 export const storefront = createNextjsStorefront({
   storeId: process.env.NEXT_PUBLIC_STORE_ID!,
   apiKey: process.env.NEXT_PUBLIC_API_KEY!,
-  environment: Environment.Staging,
+  environment: production ? Environment.Production : Environment.Staging,
   tokenStorageOptions: { prefix: "myapp_" },
   onTokensUpdated: (accessToken, refreshToken) => {
     if (typeof window !== "undefined") {
@@ -272,8 +295,19 @@ export const storefront = createNextjsStorefront({
       });
     }
   },
+  // The API refused a refresh and the SDK cleared the session. Checkout still holds the
+  // refused pair: start a new anonymous session, whose tokens reach checkout through
+  // onTokensUpdated. Deferred so it runs after the SDK's clear finishes.
+  onTokensCleared: () => {
+    if (typeof window === "undefined") return;
+    setTimeout(() => {
+      storefront.bootstrap().catch(console.error);
+    }, 0);
+  },
 });
 ```
+
+Browser analytics follows the session from the same two callbacks: see `analytics/`.
 
 **Step 2: Bootstrap + init checkout in a root client component**
 
@@ -285,20 +319,27 @@ No provider wrapper needed — `initCheckout` is called once at the root and `us
 
 import { useEffect } from "react";
 import { initCheckout, destroyCheckout } from "@commercengine/checkout/react";
-import { storefront } from "@/lib/storefront";
+import { checkoutEnvironment, storefront } from "@/lib/storefront";
 
 export function StorefrontBootstrap() {
   useEffect(() => {
+    let active = true;
+
     async function init() {
-      await storefront.bootstrap();
+      // Rejects once if the API refused to refresh a stored session; the retry starts a new one
+      await storefront.bootstrap().catch(() => storefront.bootstrap());
 
       const sdk = storefront.clientStorefront();
       const accessToken = await sdk.getAccessToken();
       const refreshToken = await sdk.session.peekRefreshToken();
 
+      // Unmounted meanwhile (Strict Mode or Fast Refresh): cleanup already ran
+      if (!active) return;
+
       initCheckout({
         storeId: process.env.NEXT_PUBLIC_STORE_ID!,
         apiKey: process.env.NEXT_PUBLIC_API_KEY!,
+        environment: checkoutEnvironment,
         authMode: "provided",
         accessToken: accessToken ?? undefined,
         refreshToken: refreshToken ?? undefined,
@@ -308,8 +349,11 @@ export function StorefrontBootstrap() {
       });
     }
 
-    init();
-    return () => destroyCheckout();
+    init().catch(console.error);
+    return () => {
+      active = false;
+      destroyCheckout();
+    };
   }, []);
 
   return null;
@@ -355,6 +399,7 @@ function Header() {
 | CRITICAL | Using `publicStorefront()` for cart/auth/order flows | Use `await serverStorefront()` on server or `clientStorefront()` on client |
 | CRITICAL | Using `clientStorefront()` on the server | Use `await storefront.serverStorefront()` — `clientStorefront()` throws on server |
 | HIGH | Missing `StorefrontBootstrap` | Mount a client component calling `storefront.bootstrap()` in the root layout |
+| HIGH | Hosted Checkout keeps refused tokens after the SDK ends a session | Add the browser-only, deferred `onTokensCleared` above |
 | HIGH | Calling `serverStorefront()` in a Client Component | Client Components must use `storefront.clientStorefront()` |
 | HIGH | Bootstrapping anonymous auth in SSG/root-layout code | Use `storefront.publicStorefront()` instead |
 | MEDIUM | Session-aware data in the root layout | Move it into a nested boundary and use `await storefront.serverStorefront()` |

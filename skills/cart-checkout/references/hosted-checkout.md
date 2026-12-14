@@ -79,11 +79,12 @@ Use **Checkout Studio** for checkout customization:
 
 | Callback | Payload | Description |
 |----------|---------|-------------|
-| `onReady` | — | Checkout iframe is loaded and ready. |
+| `onReady` | `{ user }` | Checkout iframe is loaded and ready. `user` is the iframe's hydrated `UserInfo`, or `null` with no session, so `isLoggedIn` / `user` are already correct inside the callback. |
 | `onOpen` | — | Checkout overlay became visible. |
 | `onClose` | — | Checkout overlay was closed. |
 | `onComplete` | `{ id, orderNumber }` | Order was placed successfully. |
 | `onCartUpdate` | `{ count, total, currency }` | Cart contents changed. |
+| `onAnalyticsEvent` | `AnalyticsEvent` (`track` or `identify` envelope) | Segment-spec analytics event built inside checkout (cart, coupon, checkout-step, payment and order events). Needs `@commercengine/checkout` 0.5.0+. With the `@commercengine/analytics` 0.4.1 browser runtime, pass `tracker.fromCheckout`: it forwards track events (attaching this page's destination identifiers, which the iframe can't see) and drops identify events, since identity follows the session through `tracker.setUser`. Don't rebuild these events in your page. See `analytics/`. |
 | `onTokensUpdated` | `{ accessToken, refreshToken }` | Tokens changed (anonymous auth, login, logout, refresh). Use this for token sync. **Note:** Checkout's callback receives a single object `({ accessToken, refreshToken })`, while the SDK's `onTokensUpdated` receives two separate arguments `(accessToken, refreshToken)`. Do not mix up the signatures. |
 | `onLogin` | `{ user, loginMethod }` | User logged in (semantic event). `loginMethod` is `"whatsapp"`, `"phone"`, or `"email"`. |
 | `onLogout` | `{ user }` | User logged out (semantic event). |
@@ -96,15 +97,16 @@ Use **Checkout Studio** for checkout customization:
 |--------|-------------|
 | `openCart()` | Open the cart drawer. |
 | `openCheckout()` | Open the checkout directly, skipping the cart drawer. |
+| `openLogin()` | Open the login drawer on its own, without the cart or checkout. On login it closes, and `onLogin` / `onTokensUpdated` fire as usual. Use it to reuse checkout's login UI as your site's login. |
 | `close()` | Close the checkout overlay. |
 | `addToCart(productId, variantId, quantity?)` | Add an item. `variantId` can be `null`. `quantity` defaults to `1`. |
 | `updateTokens(accessToken, refreshToken?)` | Sync auth tokens from your app into checkout. |
-| `getCart()` | Returns `{ count, total, currency }`. Vanilla JS only. |
-| `getTokens()` | Returns latest `{ accessToken, refreshToken }` seen from `auth:tokens-updated`, or `null` if not received yet. Vanilla JS only. |
-| `destroy()` | Remove the iframe and clean up all listeners. Vanilla JS only. |
+| `getCart()` | Returns `{ count, total, currency }`. On the `Checkout` instance from `Commercengine.init()` (CDN / `@commercengine/js`) only. |
+| `getTokens()` | Returns latest `{ accessToken, refreshToken, user }` seen from `auth:tokens-updated`, or `null` if not received yet. `Checkout` instance only. |
+| `destroy()` | Remove the iframe and clean up all listeners. `Checkout` instance only. |
 | `destroyCheckout()` | Cleanup function — removes iframe and listeners. Exported from all framework bindings. Call on unmount. |
-| `getCheckout()` | Returns current checkout state for imperative access. Vanilla JS only. |
-| `subscribeToCheckout(selector, callback)` | Subscribe to state changes with a selector function. Vanilla JS only. |
+| `getCheckout()` | Returns a non-reactive snapshot of the state with `openCart`, `openCheckout`, `openLogin`, `close`, `addToCart` and `updateTokens`. Root export, also re-exported by every binding. |
+| `subscribeToCheckout(selector, callback)` | Subscribe to state changes with a selector function. Root export, also re-exported by every binding. |
 
 ### Events (Vanilla JS)
 
@@ -117,6 +119,7 @@ For event-driven integration using `checkout.on()`:
 | `close` | — | Overlay was closed. |
 | `complete` | `{ id, orderNumber }` | Order placed. |
 | `cart:updated` | `{ count, total, currency }` | Cart changed. |
+| `analytics:event` | `AnalyticsEvent` | Analytics envelope built inside checkout. Same as `onAnalyticsEvent`. |
 | `auth:tokens-updated` | `{ accessToken, refreshToken }` | Tokens changed (anonymous auth, login, logout, refresh). |
 | `auth:login` | `{ user, loginMethod }` | User logged in (semantic event). |
 | `auth:logout` | `{ user }` | User logged out (semantic event). |
@@ -131,7 +134,7 @@ Event listener methods: `checkout.on(event, handler)`, `checkout.once(event, han
 
 ### SPA Storefront Config (Shared)
 
-All SPA frameworks (React, Vue, Svelte, Solid) share this storefront config. It wires the SDK→checkout direction of the token sync. Place this in a shared module (e.g., `lib/storefront.ts`):
+All SPA frameworks (React, Vue, Svelte, Solid) share this storefront config. It wires the SDK→checkout direction of the token sync, and starts a new anonymous session when the SDK ends one after a refused refresh (see `setup/` § "When a Refresh Is Refused"). Place this in a shared module (e.g., `lib/storefront.ts`):
 
 ```typescript
 // lib/storefront.ts
@@ -150,6 +153,14 @@ export const storefront = createStorefront({
     tokenStorage,
     onTokensUpdated: (accessToken, refreshToken) => {
       getCheckout().updateTokens(accessToken, refreshToken);
+    },
+    // The API refused a refresh and the SDK cleared the session. Checkout still holds
+    // the refused pair: start a new anonymous session, whose tokens reach checkout
+    // through onTokensUpdated. Deferred so it runs after the SDK's clear finishes.
+    onTokensCleared: () => {
+      setTimeout(() => {
+        storefront.session().ensureAccessToken().catch(console.error);
+      }, 0);
     },
   },
 });
@@ -173,7 +184,10 @@ function Root() {
   useEffect(() => {
     const init = async () => {
       const sessionSdk = storefront.session();
-      const accessToken = await sessionSdk.ensureAccessToken();
+      // Retries once: the first call rejects if the API refuses to refresh a stored session.
+      const accessToken = await sessionSdk
+        .ensureAccessToken()
+        .catch(() => sessionSdk.ensureAccessToken());
       const refreshToken = await sessionSdk.session.peekRefreshToken();
 
       initCheckout({
@@ -232,6 +246,7 @@ function AddToCartButton({ productId, variantId }: Props) {
 | `user` | `UserInfo \| null` | Current user info (decoded from JWT) |
 | `openCart()` | `function` | Open the cart drawer |
 | `openCheckout()` | `function` | Open checkout directly (skips cart) |
+| `openLogin()` | `function` | Open the login drawer on its own |
 | `close()` | `function` | Close the overlay |
 | `addToCart(productId, variantId, quantity?)` | `function` | Add an item to the cart |
 | `updateTokens(accessToken, refreshToken?)` | `function` | Sync auth tokens from your app |
@@ -244,13 +259,24 @@ Uses the React binding in a `"use client"` provider. Since Next.js storefronts u
 
 ```typescript
 // lib/storefront.ts
+import type { CheckoutConfig } from "@commercengine/checkout";
 import { Environment } from "@commercengine/storefront";
 import { createNextjsStorefront } from "@commercengine/storefront/nextjs";
 
-export const storefront = createNextjsStorefront({
+// One setting picks the environment for the SDK and checkout (initCheckout defaults to production)
+const production = process.env.NEXT_PUBLIC_CE_ENV === "production";
+
+/** Hosted Checkout runs against the same store and environment as the SDK. */
+export const checkoutConfig = {
   storeId: process.env.NEXT_PUBLIC_STORE_ID!,
   apiKey: process.env.NEXT_PUBLIC_API_KEY!,
-  environment: Environment.Staging,
+  environment: production ? "production" : "staging",
+} satisfies Pick<CheckoutConfig, "storeId" | "apiKey" | "environment">;
+
+export const storefront = createNextjsStorefront({
+  storeId: checkoutConfig.storeId,
+  apiKey: checkoutConfig.apiKey,
+  environment: production ? Environment.Production : Environment.Staging,
   tokenStorageOptions: { prefix: "myapp_" },
   onTokensUpdated: (accessToken, refreshToken) => {
     if (typeof window !== "undefined") {
@@ -258,6 +284,15 @@ export const storefront = createNextjsStorefront({
         getCheckout().updateTokens(accessToken, refreshToken);
       });
     }
+  },
+  // The API refused a refresh and the SDK cleared the session. Checkout still holds
+  // the refused pair: start a new anonymous session, whose tokens reach checkout
+  // through onTokensUpdated. Deferred so it runs after the SDK's clear finishes.
+  onTokensCleared: () => {
+    if (typeof window === "undefined") return;
+    setTimeout(() => {
+      storefront.bootstrap().catch(console.error);
+    }, 0);
   },
 });
 ```
@@ -272,20 +307,20 @@ No provider wrapper needed — `initCheckout` is called once at the root and `us
 
 import { useEffect } from "react";
 import { initCheckout, destroyCheckout } from "@commercengine/checkout/react";
-import { storefront } from "@/lib/storefront";
+import { checkoutConfig, storefront } from "@/lib/storefront";
 
 export function StorefrontBootstrap() {
   useEffect(() => {
     async function init() {
-      await storefront.bootstrap();
+      // Retries once: the first call rejects if the API refuses to refresh a stored session.
+      await storefront.bootstrap().catch(() => storefront.bootstrap());
 
       const sdk = storefront.clientStorefront();
       const accessToken = await sdk.getAccessToken();
       const refreshToken = await sdk.session.peekRefreshToken();
 
       initCheckout({
-        storeId: process.env.NEXT_PUBLIC_STORE_ID!,
-        apiKey: process.env.NEXT_PUBLIC_API_KEY!,
+        ...checkoutConfig,
         authMode: "provided",
         accessToken: accessToken ?? undefined,
         refreshToken: refreshToken ?? undefined,
@@ -326,6 +361,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
 2. The SDK's `onTokensUpdated` pushes every token change to checkout
 3. Checkout's `onTokensUpdated` pushes token changes back into the client storefront
 4. Returning visitors rehydrate from the existing session cookies
+5. If the API refuses a refresh, the SDK's `onTokensCleared` starts a new anonymous session, which reaches checkout through step 2
 
 Then use `useCheckout()` in any client component — no provider needed.
 
@@ -344,7 +380,10 @@ import App from "./App.vue";
 
 async function bootstrap() {
   const sessionSdk = storefront.session();
-  const accessToken = await sessionSdk.ensureAccessToken();
+  // Retries once: the first call rejects if the API refuses to refresh a stored session.
+  const accessToken = await sessionSdk
+    .ensureAccessToken()
+    .catch(() => sessionSdk.ensureAccessToken());
   const refreshToken = await sessionSdk.session.peekRefreshToken();
 
   initCheckout({
@@ -393,7 +432,10 @@ import { storefront } from "~/lib/storefront";
 
 export default defineNuxtPlugin(async () => {
   const sessionSdk = storefront.session();
-  const accessToken = await sessionSdk.ensureAccessToken();
+  // Retries once: the first call rejects if the API refuses to refresh a stored session.
+  const accessToken = await sessionSdk
+    .ensureAccessToken()
+    .catch(() => sessionSdk.ensureAccessToken());
   const refreshToken = await sessionSdk.session.peekRefreshToken();
 
   initCheckout({
@@ -428,7 +470,10 @@ npm install @commercengine/checkout @commercengine/storefront
     if (!browser) return;
 
     const sessionSdk = storefront.session();
-    const accessToken = await sessionSdk.ensureAccessToken();
+    // Retries once: the first call rejects if the API refuses to refresh a stored session.
+    const accessToken = await sessionSdk
+      .ensureAccessToken()
+      .catch(() => sessionSdk.ensureAccessToken());
     const refreshToken = await sessionSdk.session.peekRefreshToken();
 
     initCheckout({
@@ -480,7 +525,10 @@ import { storefront } from "./lib/storefront";
 function Root() {
   onMount(async () => {
     const sessionSdk = storefront.session();
-    const accessToken = await sessionSdk.ensureAccessToken();
+    // Retries once: the first call rejects if the API refuses to refresh a stored session.
+    const accessToken = await sessionSdk
+      .ensureAccessToken()
+      .catch(() => sessionSdk.ensureAccessToken());
     const refreshToken = await sessionSdk.session.peekRefreshToken();
 
     initCheckout({
@@ -545,6 +593,14 @@ const storefront = createStorefront({
     onTokensUpdated: (accessToken, refreshToken) => {
       getCheckout().updateTokens(accessToken, refreshToken);
     },
+    // The API refused a refresh and the SDK cleared the session. Checkout still holds
+    // the refused pair: start a new anonymous session, whose tokens reach checkout
+    // through onTokensUpdated. Deferred so it runs after the SDK's clear finishes.
+    onTokensCleared: () => {
+      setTimeout(() => {
+        storefront.session().ensureAccessToken().catch(console.error);
+      }, 0);
+    },
   },
 });
 
@@ -555,7 +611,10 @@ export function initHostedCheckout() {
   if (initPromise) return initPromise;
 
   initPromise = (async () => {
-    const accessToken = await sessionSdk.ensureAccessToken();
+    // Retries once: the first call rejects if the API refuses to refresh a stored session.
+    const accessToken = await sessionSdk
+      .ensureAccessToken()
+      .catch(() => sessionSdk.ensureAccessToken());
     const refreshToken = await tokenStorage.getRefreshToken();
 
     initCheckout({
@@ -661,12 +720,23 @@ const storefront = createStorefront({
     onTokensUpdated: (accessToken, refreshToken) => {
       getCheckout().updateTokens(accessToken, refreshToken);
     },
+    // The API refused a refresh and the SDK cleared the session. Checkout still holds
+    // the refused pair: start a new anonymous session, whose tokens reach checkout
+    // through onTokensUpdated. Deferred so it runs after the SDK's clear finishes.
+    onTokensCleared: () => {
+      setTimeout(() => {
+        storefront.session().ensureAccessToken().catch(console.error);
+      }, 0);
+    },
   },
 });
 
 // Bootstrap session and init checkout with two-way sync
 const sessionSdk = storefront.session();
-const accessToken = await sessionSdk.ensureAccessToken();
+// Retries once: the first call rejects if the API refuses to refresh a stored session.
+const accessToken = await sessionSdk
+  .ensureAccessToken()
+  .catch(() => sessionSdk.ensureAccessToken());
 const refreshToken = await tokenStorage.getRefreshToken();
 
 initCheckout({
@@ -789,11 +859,22 @@ const storefront = createStorefront({
     onTokensUpdated: (accessToken, refreshToken) => {
       getCheckout().updateTokens(accessToken, refreshToken);
     },
+    // The API refused a refresh and the SDK cleared the session. Checkout still holds
+    // the refused pair: start a new anonymous session, whose tokens reach checkout
+    // through onTokensUpdated. Deferred so it runs after the SDK's clear finishes.
+    onTokensCleared: () => {
+      setTimeout(() => {
+        storefront.session().ensureAccessToken().catch(console.error);
+      }, 0);
+    },
   },
 });
 
 const sessionSdk = storefront.session();
-const accessToken = await sessionSdk.ensureAccessToken();
+// Retries once: the first call rejects if the API refuses to refresh a stored session.
+const accessToken = await sessionSdk
+  .ensureAccessToken()
+  .catch(() => sessionSdk.ensureAccessToken());
 const refreshToken = await tokenStorage.getRefreshToken();
 
 initCheckout({
@@ -842,6 +923,7 @@ initCheckout({
 | CRITICAL | `provided` mode without two-way sync | Must set up `onTokensUpdated` callbacks in both directions — SDK→checkout via `updateTokens()` and checkout→SDK via `setTokens()`. |
 | CRITICAL | Not syncing tokens bidirectionally | Both sides can independently refresh tokens. Without two-way sync, one side holds stale tokens — API calls fail or map to the wrong session. |
 | HIGH | Using `managed` mode in a framework app (React, Next.js, Vue, etc.) with Storefront SDK | Even without custom auth UI, the SDK's session management conflicts with checkout's. Use `provided` mode. |
+| HIGH | Checkout keeps refused tokens after the SDK ends a session | Start a new anonymous session from the SDK's `onTokensCleared`, deferred and browser only, and retry the eager bootstrap once (see `setup/` § "When a Refresh Is Refused") |
 
 ## Quick Buy
 

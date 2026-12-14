@@ -1,0 +1,14 @@
+{
+  "name": "ce-analytics",
+  "description": "Storefront analytics for Commerce Engine with @commercengine/analytics: the browser runtime (createTracker with RudderStack or Segment) that keeps the CDP's identity on the Commerce Engine session and reports page views, Segment e-commerce events mapped from SDK results, deduplication of browser and server events using the IDs storefront SDK mutations return, Hosted Checkout forwarding, ad-platform identifiers, consent and testing.",
+  "version": "1.0.0",
+  "author": {
+    "name": "Commerce Engine",
+    "email": "support@commercengine.io"
+  },
+  "license": "MIT",
+  "homepage": "https://www.commercengine.io/docs/sdk",
+  "repository": "https://github.com/commercengine/skills",
+  "keywords": ["analytics", "segment", "rudderstack", "cdp", "tracking", "page-views", "ecommerce-events", "deduplication", "event-id", "meta-pixel", "conversions-api", "ga4", "identify", "attribution", "consent"],
+  "category": "ecommerce"
+}

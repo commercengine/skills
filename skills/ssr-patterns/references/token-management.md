@@ -2,7 +2,7 @@
 
 ## How It Works
 
-The `@commercengine/storefront` package handles token storage automatically for Next.js and TanStack Start via the `createSSRFactory` abstraction from `@commercengine/ssr-utils`.
+The `@commercengine/storefront` package handles token storage automatically for Next.js, TanStack Start, Astro and SvelteKit via the `createSSRFactory` abstraction from `@commercengine/ssr-utils`.
 
 **Three-layer model:**
 
@@ -40,6 +40,9 @@ The client and server storages share the same cookie format so hydration and nav
    → Reads cookies via getCookie() from @tanstack/react-start/server
    → Fresh per call (each server function invocation)
 
+   Astro / SvelteKit: serverStorefront(cookies) — from the /astro/server or /sveltekit/server entry
+   → Reads and writes the request's cookies object passed at the call site
+
 5. Client-side session
    storefront.clientStorefront()
    → SDK reads matching session cookies in the browser
@@ -49,6 +52,12 @@ The client and server storages share the same cookie format so hydration and nav
    Server function or client session flow updates tokens
    → Cookies update (server-side via setCookie, client-side via browser cookies)
    → Returning renders continue the same session
+   → A server-side change fires no browser callbacks: resync the browser (see below)
+
+7. Refused refresh (storefront-sdk 0.17+)
+   Expired access token → SDK renews it → API answers 400, 401 or 403
+   → SDK clears the stored tokens (token cookies) and calls onTokensCleared
+   → The next session call starts a new anonymous session (onTokensUpdated)
 ```
 
 ## Returning Users & Cookie Hydration
@@ -57,7 +66,7 @@ When a user returns to the site, their session cookies (access + refresh tokens)
 
 - `serverStorefront()` **automatically reads existing cookies** and participates in the returning user's session — whether anonymous or logged-in. No bootstrap needed for the server to see the session.
 - `clientStorefront()` reads the same cookies on the browser side after hydration.
-- `bootstrap()` is a **no-op** when cookies already exist. It only creates a new anonymous session on first visit.
+- `bootstrap()` makes **no request** while the stored access token is valid; the SDK counts a token in its last 30 seconds as expired. It refreshes an expired one, and only creates a new anonymous session when there are no tokens (first visit, or after the SDK ended a session). If that refresh fails for a transient reason (network error or 5xx), the SDK keeps the stored pair and `bootstrap()` resolves with it, still expired.
 
 This means Server Components can render session-aware data (account, orders, cart) for returning users on the very first render, because the cookies are sent with the request.
 
@@ -74,19 +83,57 @@ import { storefront } from "@/lib/storefront";
 
 export function StorefrontBootstrap() {
   useEffect(() => {
-    storefront.bootstrap().catch(console.error);
+    // Rejects once if the API refuses to refresh a stored session (the SDK clears it);
+    // the retry starts a new anonymous session.
+    storefront
+      .bootstrap()
+      .catch(() => storefront.bootstrap())
+      .catch(console.error);
   }, []);
   return null;
 }
 ```
 
-`bootstrap()` is deduped — concurrent calls resolve to a single operation. If a session already exists in cookies, it's a no-op.
+`bootstrap()` is deduped — concurrent calls resolve to a single operation — and can run again once it settles. If a valid session (more than 30 seconds left) already exists in cookies, it makes no request. Resolving does not guarantee a current token: after a transient refresh failure it resolves with the expired pair. Where that matters, as before handing the pair to Hosted Checkout, check `(await sdk.session.peekUserInfo())?.tokenExpiry`.
 
 After that eager bootstrap is in place, ordinary session-aware SDK calls such as `sdk.cart.getWishlist()`, `sdk.cart.addToWishlist()`, `sdk.cart.getUserCart()`, and `sdk.customer.listAddresses()` do not need their own manual `ensureAccessToken()` call.
 
+## When a Refresh Is Refused
+
+Since storefront-sdk 0.17, when the API refuses to renew an expired session (HTTP 400, 401 or 403), the SDK clears the stored tokens and calls `onTokensCleared`. A network error or 5xx keeps the tokens for a later retry. This can happen in the browser or during a server request; on the server the cookies are deleted only where the framework allows cookie writes (not in a Next.js Server Component).
+
+- `bootstrap()` / `ensureAccessToken()` rejects for the call that hit the refusal; retry once.
+- A server call made at that moment fails in one of two ways. Where the request's cookie reads see the clear (Next.js Server Actions and Route Handlers, Astro, SvelteKit), a call that takes the user or customer ID from the session (the parameterless overloads such as `getUserCart()`, `listOrders()` and `listAddresses()`) rejects with `No session available` before any request. Other calls return a 401 `error`, and so does every call where the reads don't see it: a Next.js Server Component, whose cookies are read-only, or a TanStack Start server function, whose cookie reads see only the incoming request. Catch the rejection as well as checking `error`, and render the signed-out state.
+- A signed-in shopper must sign in again. Reset signed-in UI in `onTokensCleared` (browser only).
+- With Hosted Checkout, call `storefront.bootstrap()` from a browser-only, deferred `onTokensCleared` so checkout gets the new anonymous tokens through `onTokensUpdated` (see the framework references).
+- Browser analytics follows the session from the same `onTokensUpdated` / `onTokensCleared` callbacks: see `analytics/`.
+
+## After a Server-Side Session Change
+
+`onTokensUpdated` and `onTokensCleared` run only in the SDK that changed the tokens. A Server Action, server function, form action or API route that signs the shopper in or out (or hits a refused refresh) changes the cookies through the server SDK: the browser callbacks don't fire, so Hosted Checkout and browser analytics keep the previous pair. The browser client reads the cookies on demand, so once the server call resolves, resync from the browser:
+
+```typescript
+// In the browser, after a server call that changed the session
+import { getCheckout } from "@commercengine/checkout";
+import { storefront } from "@/lib/storefront";
+
+export async function syncSessionFromCookies() {
+  // Starts a new anonymous session if the server cleared the cookies (fires onTokensUpdated)
+  await storefront.bootstrap().catch(() => storefront.bootstrap());
+
+  const sdk = storefront.clientStorefront();
+  const accessToken = await sdk.session.peekAccessToken();
+  const refreshToken = await sdk.session.peekRefreshToken();
+  // Push even when bootstrap made no request: the server already changed the pair
+  if (accessToken) getCheckout().updateTokens(accessToken, refreshToken ?? undefined);
+}
+```
+
+Update signed-in UI and the analytics identity here as well, as `onTokensUpdated` would.
+
 ## Configuration
 
-Both `createNextjsStorefront()` and `createTanStackStartStorefront()` accept `tokenStorageOptions`:
+`createNextjsStorefront()`, `createTanStackStartStorefront()`, `createAstroStorefront()` and `createSvelteKitStorefront()` (and their server counterparts) all accept `tokenStorageOptions`:
 
 | Property | Default | Notes |
 |----------|---------|-------|
@@ -101,8 +148,8 @@ The client and server cookie configurations are automatically aligned — you do
 
 ## Security Notes
 
-- `NEXT_PUBLIC_API_KEY` / `VITE_API_KEY` are safe for client-side storefront use — they are scoped to public storefront operations.
+- `NEXT_PUBLIC_API_KEY` / `VITE_API_KEY` / `PUBLIC_API_KEY` are safe for client-side storefront use — they are scoped to public storefront operations.
 - Public reads should use `publicStorefront()` instead of creating anonymous sessions unnecessarily.
 - Token refresh is automatic in managed session mode.
-- Logout should clear session tokens so checkout or account UI does not hold stale state.
+- `sdk.auth.logout()` returns new signed-out tokens, which the SDK stores (and passes to `onTokensUpdated`): do not clear tokens after it. The SDK clears them itself only after a refused refresh (`onTokensCleared`).
 - Cookies are not `httpOnly` — the browser session client must be able to read/write them.

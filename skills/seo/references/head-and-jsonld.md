@@ -18,7 +18,7 @@ interface CommerceSeoHead {
 Two details drive every rendering decision:
 
 - **`property` vs `name`.** Open Graph uses RDFa `property=`; everything else uses `name=`. Branch on which key is present — emitting `name="og:title"` is silently wrong.
-- **`scripts[].content` is already escaped** by `serializeJsonLd` (`<`, `>`, `&` → `<` etc.). Do not re-stringify it, and do not escape it again.
+- **`scripts[].content` is already escaped** by `serializeJsonLd` (`<`, `>`, `&` → `\u003c`, `\u003e`, `\u0026`). Do not re-stringify it, and do not escape it again.
 
 ## Per-Framework Rendering
 
@@ -28,13 +28,14 @@ Next has first-class metadata; do not hand-render tags.
 
 ```typescript
 // app/product/[slug]/page.tsx
+import { serializeJsonLd } from "@commercengine/seo";
 import { createProductMetadata, productOpenGraphTags } from "@commercengine/seo/nextjs";
 import { seo } from "@/lib/seo";
 
 export async function generateMetadata({ params }): Promise<Metadata> {
   const { slug } = await params;
-  const { data } = await storefront.publicStorefront().catalog.getProductDetail({ product_id: slug });
-  if (!data?.product) return { title: slug };
+  const { data, error } = await storefront.publicStorefront().catalog.getProductDetail({ product_id: slug });
+  if (error || !data?.product) return { title: slug };
   return createProductMetadata(seo, data.product);
 }
 
@@ -54,7 +55,7 @@ export default async function ProductPage({ params }) {
         <script
           key={schema["@type"]}
           type="application/ld+json"
-          dangerouslySetInnerHTML={{ __html: safeJsonLd(schema) }}
+          dangerouslySetInnerHTML={{ __html: serializeJsonLd(schema) }}
         />
       ))}
       {/* ...page... */}
@@ -73,26 +74,29 @@ For categories use `createCategoryMetadata(seo, category)`. It needs a real `Cat
 ---
 // src/pages/product/[slug].astro
 import { breadcrumbJsonLd } from "@commercengine/seo";
-import { createAstroProductHead } from "@commercengine/seo/astro";
+import { createAstroProductHead, serializeJsonLd } from "@commercengine/seo/astro";
 import Layout from "../../layouts/Layout.astro";
-import { seo, site } from "../../lib/seo";
+import { seo } from "../../lib/seo";
 
 const product = /* ...fetch... */;
 const seoHead = product ? await createAstroProductHead(seo, product) : undefined;
 
 // `productHead` emits the product schema only — the breadcrumb stays the page's job.
-const origin = site.url.replace(/\/+$/, "");
+// `seo.config.site.url` is the normalized origin (no trailing slash).
+const origin = seo.config.site.url;
 const category = product?.categories?.[0];
-const breadcrumb = breadcrumbJsonLd([
-  { name: "Home", url: `${origin}/` },
-  ...(category?.name && category?.slug
-    ? [{ name: category.name, url: (await seo.categoryUrl(category)) ?? origin }]
-    : []),
-  { name: product?.name ?? "Product", url: (await seo.productUrl(product)) ?? origin },
-]);
+const breadcrumb = product
+  ? breadcrumbJsonLd([
+      { name: "Home", url: `${origin}/` },
+      ...(category ? [{ name: category.name, url: (await seo.categoryUrl(category)) ?? origin }] : []),
+      { name: product.name, url: (await seo.productUrl(product)) ?? origin },
+    ])
+  : undefined;
 ---
 <Layout seoHead={seoHead} title={fallbackTitle}>
-  <script is:inline slot="head" type="application/ld+json" set:html={JSON.stringify(breadcrumb)} />
+  {breadcrumb && (
+    <script is:inline slot="head" type="application/ld+json" set:html={serializeJsonLd(breadcrumb)} />
+  )}
   <ProductContent client:idle serverProduct={product} />
 </Layout>
 ```
@@ -295,10 +299,41 @@ function useRetireDefaults(head: CommerceSeoHead | null) {
 
 | Product shape | Schema |
 |---------------|--------|
-| `has_variant: false` | `Product` with `offers: Offer` |
-| `has_variant: true` | `ProductGroup` with `hasVariant[]` and `variesBy[]` |
+| `has_variant: false` | `Product`, with `offers: Offer` when `pricing` is set |
+| `has_variant: true` | `ProductGroup` with `hasVariant[]` and `variesBy[]`; each variant carries its own `Offer` when it has pricing |
 
 `AggregateRating` is included automatically when `reviews_count > 0` — do not hand-roll it.
+
+### Availability
+
+Availability is read from `stock_available` and nothing else, on the product and on each variant:
+
+| Surface | In stock | Out of stock |
+|---------|----------|--------------|
+| JSON-LD `Offer.availability` | `https://schema.org/InStock` | `https://schema.org/OutOfStock` |
+| `og:availability` | `instock` | `outofstock` |
+| `product:availability` | `in stock` | `out of stock` |
+| Markdown `Available` | `Yes` | `No` |
+
+There is no `BackOrder` or `preorder`. Product and variant detail carry no backorder flag, so a page cannot tell that an out-of-stock product still takes orders, and the package does not guess. Do not post-process the schema to add it from some other field.
+
+### Nullable SEO, names and SKUs
+
+With storefront SDK 0.17, `ProductDetail.seo` can be `null` (and so can its `title` and `description`), a variant's `name` can be `null`, and `sku` can be `null` on products, variants and listed items. None of these throw:
+
+- **Head and Next.js metadata** — after any `enrichProduct` override, the title is `seo?.title`, then the product `name`; the description is `seo?.description`, then `description`, then `short_description`.
+- **JSON-LD** — a variant without a name uses the product name; a missing SKU leaves `sku` out of the `Product` and its `Offer`.
+- **Markdown** — a product without a SKU has no `SKU` line; variant, category and search tables show `-` for a missing name or SKU.
+
+Code of your own that reads these fields (an `enrichProduct` hook, a template) needs the same checks.
+
+### Records without pricing
+
+`pricing` is nullable on `Product`, `ProductDetail`, `Variant` and `Item`: a record has none when no pricing is configured. A product with variants carries its default variant's pricing at the product level, and each variant its own. A record without pricing does not throw:
+
+- **JSON-LD** — no `Offer`. `ProductSchema.offers` is optional, so code that reads `schema.offers.price` needs a check.
+- **Open Graph** — `og:price:*` / `product:price:*` state the product's pricing, which for a product with variants is the `is_default` variant's (the package also falls back to that variant itself). With neither, the price tags are left out; `og:type` and availability stay.
+- **Markdown** — no `## Pricing` section and no currency footer, and `-` in the price column of variant, category and search tables.
 
 ### `variesBy`
 
@@ -311,6 +346,8 @@ Google supports six variant dimensions. The package maps a `variantOption` to a 
 `suggestedAge` is deliberately **not** supported: schema.org types it as a `QuantitativeValue`, and inferring a numeric range from arbitrary merchant text would be guessing.
 
 Attributes that repeat a variant axis are excluded from `additionalProperty`, so a value never appears twice.
+
+A product **attribute** of type `color` carries one `{ name, hexcode }` object. Its `name` is the value written to `additionalProperty` and to the Markdown `## Attributes` list; the hex code is not published.
 
 ### Breadcrumbs are yours
 
